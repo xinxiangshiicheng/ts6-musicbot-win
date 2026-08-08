@@ -1,0 +1,447 @@
+"""
+Bilibili audio extraction via direct API calls.
+
+yt-dlp is unreliable with Bilibili (HTTP 412), so we use the Bilibili API directly.
+Flow: parse BV/AV → view API (get cid) → playurl API (DASH audio) → download → ffmpeg convert.
+
+Supports BV号, AV号, full bilibili.com URLs, and multi-part videos (分P).
+
+VIP support:
+  Set BILI_SESSDATA env var to unlock Hi-Res/FLAC/Dolby audio (requires 大会员).
+  Without it, guest mode still works with AAC 131kbps.
+"""
+
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import subprocess
+import uuid
+
+import aiohttp
+
+log = logging.getLogger(__name__)
+
+# ── URL patterns ────────────────────────────────────────────────────
+_BV_RE = re.compile(r'BV[a-zA-Z0-9]{10}', re.IGNORECASE)
+_AV_RE = re.compile(r'av\d+', re.IGNORECASE)
+
+_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+    'Referer': 'https://www.bilibili.com/',
+}
+
+# API endpoints
+_API_VIEW = 'https://api.bilibili.com/x/web-interface/view'
+_API_PLAYURL = 'https://api.bilibili.com/x/player/playurl'
+
+# VIP cookie — loaded lazily
+_sessdata: str | None = None
+_sessdata_checked: bool = False
+_vip_active: bool = False
+
+# Audio quality ID descriptions for logging
+_AUDIO_QUALITY = {
+    30216: 'AAC 64kbps',
+    30232: 'AAC 128kbps',
+    30280: 'AAC 192kbps',
+    30251: 'FLAC 无损',
+    30250: 'Dolby Audio',
+    30252: 'Dolby Atmos',
+}
+
+
+def _get_sessdata() -> str | None:
+    """Get SESSDATA from environment, cached."""
+    global _sessdata
+    if _sessdata is None:
+        val = os.getenv('BILI_SESSDATA', '').strip()
+        if val:
+            _sessdata = val
+    return _sessdata
+
+
+def _build_session() -> aiohttp.ClientSession:
+    """Build aiohttp session with or without SESSDATA cookie."""
+    sessdata = _get_sessdata()
+    if sessdata:
+        jar = aiohttp.CookieJar()
+        cookies = {'SESSDATA': sessdata}
+        return aiohttp.ClientSession(cookie_jar=jar, cookies=cookies)
+    return aiohttp.ClientSession()
+
+
+def _get_headers_with_cookie() -> dict:
+    """Get headers, optionally with SESSDATA cookie."""
+    headers = dict(_HEADERS)
+    sessdata = _get_sessdata()
+    if sessdata:
+        headers['Cookie'] = f'SESSDATA={sessdata}'
+    return headers
+
+
+async def check_vip_status(session: aiohttp.ClientSession) -> bool:
+    """Check if SESSDATA is valid and user has VIP.
+
+    Returns True if VIP features are available.
+    """
+    global _vip_active, _sessdata_checked
+    if _sessdata_checked:
+        return _vip_active
+
+    _sessdata_checked = True
+    sessdata = _get_sessdata()
+    if not sessdata:
+        log.info("Bilibili: 访客模式（未配置 BILI_SESSDATA）")
+        _vip_active = False
+        return False
+
+    try:
+        # Verify cookie by calling nav API
+        async with session.get(
+            'https://api.bilibili.com/x/web-interface/nav',
+            headers=_get_headers_with_cookie(),
+        ) as resp:
+            data = await resp.json()
+
+        if data.get('code') == 0:
+            info = data.get('data', {})
+            uname = info.get('uname', '?')
+            vip_type = info.get('vipType', 0)
+            is_vip = vip_type >= 2  # 2 = 大会员
+            _vip_active = is_vip
+            if is_vip:
+                log.info("Bilibili: 大会员登录成功 (%s)，Hi-Res/FLAC 已解锁", uname)
+            else:
+                log.info("Bilibili: 已登录 (%s)，非大会员，使用普通音质", uname)
+            return is_vip
+        else:
+            log.warning("Bilibili: SESSDATA 无效 (code=%s)，使用访客模式",
+                        data.get('code'))
+            _vip_active = False
+            return False
+    except Exception as e:
+        log.warning("Bilibili: 验证 SESSDATA 失败: %s，使用访客模式", e)
+        _vip_active = False
+        return False
+
+
+def is_bilibili_input(text: str) -> bool:
+    """Check if text is a Bilibili BV号, AV号, or URL."""
+    text = text.strip()
+    if _BV_RE.search(text) or _AV_RE.search(text):
+        return True
+    if 'bilibili.com' in text and '/video/' in text:
+        return True
+    if 'b23.tv' in text:
+        return True
+    return False
+
+
+async def _api_get(session: aiohttp.ClientSession, url: str,
+                   params: dict) -> dict:
+    """Make a GET request to Bilibili API with proper headers and optional cookie."""
+    headers = _get_headers_with_cookie()
+    log.debug("Bilibili API: %s params=%s", url.split('/')[-1], {k: v for k, v in params.items() if k != 'bvid'})
+    async with session.get(url, params=params, headers=headers) as resp:
+        data = await resp.json()
+    code = data.get('code')
+    if code != 0:
+        msg = data.get('message', 'unknown')
+        log.error("Bilibili API error: code=%s msg=%s url=%s", code, msg, url)
+        raise ValueError(f"Bilibili API error: {msg} (code={code})")
+    return data['data']
+
+
+async def _get_video_info(session: aiohttp.ClientSession,
+                          text: str) -> dict:
+    """Get video metadata from the view API.
+
+    Returns dict with: bvid, aid, title, duration, cid, pages, owner.
+    """
+    text = text.strip()
+    params = {}
+
+    bv_match = _BV_RE.search(text)
+    av_match = _AV_RE.search(text)
+
+    if bv_match:
+        params['bvid'] = bv_match.group(0)
+    elif av_match:
+        params['aid'] = av_match.group(0).replace('av', '')
+    else:
+        raise ValueError(f"无法识别 Bilibili 视频 ID: {text}")
+
+    data = await _api_get(session, _API_VIEW, params)
+
+    return {
+        'bvid': data['bvid'],
+        'aid': data['aid'],
+        'title': data['title'],
+        'duration': data['duration'],
+        'cid': data['cid'],
+        'pages': data.get('pages', []),
+        'owner': data.get('owner', {}).get('name', ''),
+        'pic': data.get('pic', ''),
+    }
+
+
+async def _get_audio_url(session: aiohttp.ClientSession,
+                          bvid: str, cid: int) -> str:
+    """Get the best audio stream URL via the playurl API.
+
+    With SESSDATA (大会员): tries Hi-Res/FLAC/Dolby first.
+    Without SESSDATA: best available AAC (up to 128kbps).
+    """
+    is_vip = await check_vip_status(session)
+    sessdata = _get_sessdata()
+
+    # Try with Hi-Res fnval first (requires SESSDATA + VIP), fall back to basic
+    fnval_to_try = [16]  # basic DASH always works
+    if is_vip and sessdata:
+        fnval_to_try = [17168, 16]  # try Hi-Res first, then basic
+
+    data = None
+    for fnval in fnval_to_try:
+        params = {
+            'bvid': bvid,
+            'cid': cid,
+            'fnval': fnval,
+            'fnver': 0,
+            'fourk': 1,
+            'qn': 127,
+        }
+        try:
+            data = await _api_get(session, _API_PLAYURL, params)
+            break  # success
+        except ValueError as e:
+            if 'code=-400' in str(e) or 'code=-101' in str(e):
+                log.debug("fnval=%d not available, trying fallback", fnval)
+                continue
+            raise
+
+    if data is None:
+        raise ValueError("无法获取音频流（所有格式尝试均失败）")
+
+    dash = data.get('dash')
+    if not dash:
+        raise ValueError("未获取到 DASH 音频流（可能需要登录或地区限制）")
+
+    # Collect all available audio streams
+    audio_streams = dash.get('audio', [])
+    if not audio_streams:
+        raise ValueError("该视频没有可用的音频流")
+
+    # Check for Hi-Res FLAC
+    flac = dash.get('flac')
+    if flac and flac.get('audio'):
+        log.info("Bilibili: 使用 Hi-Res FLAC 无损音质")
+        return flac['audio']['baseUrl']
+
+    # Check for Dolby Audio
+    dolby = dash.get('dolby', {})
+    dolby_audio = dolby.get('audio')
+    if dolby_audio and dolby.get('type', 0) > 0:
+        best_dolby = dolby_audio[0]
+        log.info("Bilibili: 使用 Dolby Audio (%s)", best_dolby.get('codecs', '?'))
+        return best_dolby['baseUrl']
+
+    # Pick highest bandwidth AAC stream
+    best = max(audio_streams, key=lambda s: s.get('bandwidth', 0))
+    quality_name = _AUDIO_QUALITY.get(best.get('id'), f"AAC {best.get('bandwidth', 0) // 1024}kbps")
+    log.info("Bilibili: 使用 %s (id=%s)", quality_name, best.get('id'))
+    return best['baseUrl']
+
+
+async def _download_audio(session: aiohttp.ClientSession,
+                          audio_url: str, output_path: str) -> str:
+    """Download audio stream and convert to mp3 via ffmpeg.
+
+    Uses FFmpeg to stream-convert directly from the URL (no intermediate file).
+    Returns the final mp3 file path.
+    """
+    mp3_path = output_path + '.mp3'
+
+    # Build cookie header for download if SESSDATA is available
+    cookie_header = ''
+    sessdata = _get_sessdata()
+    if sessdata:
+        cookie_header = f'Cookie: SESSDATA={sessdata}\r\n'
+
+    result = await asyncio.to_thread(
+        subprocess.run,
+        ['ffmpeg', '-y', '-nostdin',
+         '-headers', f'Referer: https://www.bilibili.com/\r\nUser-Agent: Mozilla/5.0\r\n{cookie_header}',
+         '-i', audio_url,
+         '-acodec', 'libmp3lame', '-q:a', '2',
+         '-loglevel', 'warning',
+         mp3_path],
+        capture_output=True, text=True,
+    )
+
+    if result.returncode != 0:
+        log.warning("FFmpeg stream failed, falling back to download+convert")
+        return await _download_audio_fallback(session, audio_url, output_path)
+
+    if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 1024:
+        return await _download_audio_fallback(session, audio_url, output_path)
+
+    log.info("Converted to mp3: %s (%d bytes)", mp3_path, os.path.getsize(mp3_path))
+    return mp3_path
+
+
+async def _download_audio_fallback(session: aiohttp.ClientSession,
+                                   audio_url: str, output_path: str) -> str:
+    """Fallback: download m4s then convert to mp3."""
+    m4s_path = output_path + '.m4s'
+
+    async with session.get(audio_url, headers=_get_headers_with_cookie()) as resp:
+        if resp.status != 200:
+            raise ValueError(f"下载音频失败: HTTP {resp.status}")
+        with open(m4s_path, 'wb') as f:
+            async for chunk in resp.content.iter_chunked(65536):
+                f.write(chunk)
+
+    size = os.path.getsize(m4s_path)
+    if size < 1024:
+        os.remove(m4s_path)
+        raise ValueError(f"下载的音频文件太小 ({size} bytes)，可能已过期")
+
+    log.info("Downloaded %d bytes, converting to mp3...", size)
+
+    mp3_path = output_path + '.mp3'
+    result = await asyncio.to_thread(
+        subprocess.run,
+        ['ffmpeg', '-y', '-nostdin', '-i', m4s_path,
+         '-acodec', 'libmp3lame', '-q:a', '2',
+         '-loglevel', 'warning',
+         mp3_path],
+        capture_output=True, text=True,
+    )
+
+    try:
+        os.remove(m4s_path)
+    except OSError:
+        pass
+
+    if result.returncode != 0:
+        raise ValueError(f"ffmpeg 转换失败: {result.stderr[:200]}")
+
+    if not os.path.exists(mp3_path):
+        raise ValueError("ffmpeg 转换后未生成文件")
+
+    return mp3_path
+
+
+async def resolve_bilibili(text: str) -> dict:
+    """Resolve a Bilibili input to track metadata.
+
+    Returns dict with: url, title, duration, webpage_url, uploader, source.
+    """
+    async with _build_session() as session:
+        info = await _get_video_info(session, text)
+
+        text_stripped = text.strip()
+        page_match = re.search(r'[?&]p=(\d+)', text_stripped)
+        page_num = int(page_match.group(1)) if page_match else 1
+
+        cid = info['cid']
+        title = info['title']
+
+        if page_num > 1 and info['pages']:
+            for p in info['pages']:
+                if p.get('page') == page_num:
+                    cid = p['cid']
+                    title = p.get('part', title)
+                    break
+
+        audio_url = await _get_audio_url(session, info['bvid'], cid)
+
+    return {
+        'url': audio_url,
+        'title': title,
+        'duration': info['duration'],
+        'webpage_url': f"https://www.bilibili.com/video/{info['bvid']}",
+        'uploader': info['owner'],
+        'source': 'bilibili',
+        '_bvid': info['bvid'],
+        '_cid': cid,
+    }
+
+
+async def get_bilibili_pages(text: str) -> list[dict]:
+    """Get all pages (parts) of a Bilibili video.
+
+    Returns list of dicts with: page, part, cid, duration, bvid.
+    """
+    async with _build_session() as session:
+        info = await _get_video_info(session, text)
+
+    pages = info.get('pages', [])
+    result = []
+    for p in pages:
+        result.append({
+            'page': p.get('page', 1),
+            'part': p.get('part', f"P{p.get('page', 1)}"),
+            'cid': p['cid'],
+            'duration': p.get('duration', 0),
+            'bvid': info['bvid'],
+            'title': info['title'],
+            'uploader': info['owner'],
+        })
+    return result
+
+
+async def download_bilibili(text: str, progress_cb=None) -> tuple[dict, str]:
+    """Download Bilibili audio to local cache.
+
+    Returns (track_info, local_path).
+    """
+    cache_dir = os.path.join(os.getenv('CACHE_DIR', './cache'), 'bilibili')
+    os.makedirs(cache_dir, exist_ok=True)
+
+    uid = hashlib.md5(text.strip().encode()).hexdigest()[:12] + '-' + uuid.uuid4().hex[:8]
+
+    async with _build_session() as session:
+        info = await _get_video_info(session, text)
+
+        text_stripped = text.strip()
+        page_match = re.search(r'[?&]p=(\d+)', text_stripped)
+        page_num = int(page_match.group(1)) if page_match else 1
+
+        cid = info['cid']
+        title = info['title']
+
+        if page_num > 1 and info['pages']:
+            for p in info['pages']:
+                if p.get('page') == page_num:
+                    cid = p['cid']
+                    title = p.get('part', title)
+                    break
+
+        if progress_cb:
+            await progress_cb(10)
+
+        audio_url = await _get_audio_url(session, info['bvid'], cid)
+
+        if progress_cb:
+            await progress_cb(25)
+
+        output_base = os.path.join(cache_dir, uid)
+        local_path = await _download_audio(session, audio_url, output_base)
+
+        if progress_cb:
+            await progress_cb(100)
+
+    track = {
+        'url': audio_url,
+        'title': title,
+        'duration': info['duration'],
+        'webpage_url': f"https://www.bilibili.com/video/{info['bvid']}",
+        'uploader': info['owner'],
+        'source': 'bilibili',
+        'local_path': local_path,
+    }
+    return track, local_path

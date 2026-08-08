@@ -1,0 +1,449 @@
+"""Reliable asynchronous audio queue and FFmpeg playback.
+
+There is exactly one queue worker.  Track control (skip/seek) only interrupts
+the current FFmpeg process, while stop shuts the whole worker down.  Keeping
+those states separate is important: using one stop flag for all three actions
+made ``!skip`` discard the rest of the queue in the original implementation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import platform
+import queue as _queue
+import subprocess
+import threading
+import time
+from collections.abc import Iterable
+
+from audio.resolver import delete_track_file, re_resolve
+
+log = logging.getLogger(__name__)
+
+IS_WINDOWS = platform.system() == "Windows"
+OUT_SAMPLE_RATE = 48000
+OUT_CHANNELS = 1
+CHUNK_FRAMES = 4096
+YT_DLP_TIMEOUT = 15
+MAX_TRACK_SECONDS = int(os.getenv("MAX_TRACK_SECONDS", "21600"))  # 6 hours
+FRESH_URL_SECONDS = 90
+
+if IS_WINDOWS:
+    AUDIO_DEVICE = os.getenv("AUDIO_DEVICE", "CABLE Input (VB-Audio Virtual Cable)")
+    _sd_output_device = None
+
+    def _find_output_device():
+        global _sd_output_device
+        if _sd_output_device is not None:
+            return _sd_output_device
+        try:
+            import sounddevice as sd
+
+            configured = AUDIO_DEVICE.strip().lower()
+            devices = sd.query_devices()
+            for i, device in enumerate(devices):
+                name = str(device["name"]).lower()
+                if device["max_output_channels"] <= 0:
+                    continue
+                if configured and configured in name:
+                    _sd_output_device = i
+                    break
+                if "cable" in name and "input" in name:
+                    _sd_output_device = i
+                    break
+            if _sd_output_device is None:
+                _sd_output_device = sd.default.device[1]
+            log.info("Audio output device #%s: %s", _sd_output_device,
+                     devices[_sd_output_device]["name"])
+            return _sd_output_device
+        except Exception as exc:
+            log.error("Audio output device unavailable: %s", exc)
+            return None
+else:
+    PULSE_SINK = os.getenv("PULSE_SINK", "musicbot_sink")
+
+
+class AudioPlayer:
+    def __init__(self):
+        self.queue: list[dict] = []
+        self.volume = max(0, min(100, int(os.getenv("AUDIO_VOLUME", "85"))))
+
+        self._loop_task: asyncio.Task | None = None
+        self._current_process: subprocess.Popen | None = None
+        self._current_track: dict | None = None
+        self._playing = False
+
+        self._stop_requested = False
+        self._skip_requested = False
+        self._seek_target: float | None = None
+        self._track_abort = threading.Event()
+
+        self._position_base = 0.0
+        self._position_started_at: float | None = None
+
+    # ── Queue lifecycle ──────────────────────────────────────────
+
+    def _ensure_worker(self) -> None:
+        # Assign the task immediately.  Testing only ``_playing`` here creates a
+        # race because the new task does not set it until the next loop tick.
+        if self._loop_task is None or self._loop_task.done():
+            self._stop_requested = False
+            self._playing = True
+            self._loop_task = asyncio.create_task(self._play_loop())
+
+    async def enqueue(self, track: dict) -> int:
+        self.queue.append(track)
+        position = len(self.queue)
+        self._ensure_worker()
+        return position
+
+    async def enqueue_many(self, tracks: Iterable[dict]) -> int:
+        items = list(tracks)
+        if not items:
+            return 0
+        self.queue.extend(items)
+        self._ensure_worker()
+        return len(items)
+
+    async def remove_queued(self, index: int) -> dict | None:
+        if not 0 <= index < len(self.queue):
+            return None
+        track = self.queue.pop(index)
+        self._delete_download(track)
+        return track
+
+    async def clear_queue(self) -> int:
+        old_queue = self.queue[:]
+        self.queue.clear()
+        for track in old_queue:
+            self._delete_download(track)
+        return len(old_queue)
+
+    async def move_queued(self, source: int, target: int) -> dict | None:
+        if not (0 <= source < len(self.queue) and 0 <= target < len(self.queue)):
+            return None
+        track = self.queue.pop(source)
+        self.queue.insert(target, track)
+        return track
+
+    async def skip(self) -> bool:
+        if self._current_track is None:
+            # Covers the tiny interval after enqueue and before the worker pops
+            # its first item.
+            if self.queue:
+                track = self.queue.pop(0)
+                self._delete_download(track)
+                return True
+            return False
+        self._seek_target = None
+        self._skip_requested = True
+        self._interrupt_current()
+        log.info("Skip requested: %s", self._current_track.get("title", "?"))
+        return True
+
+    async def stop(self) -> None:
+        self._stop_requested = True
+        self._skip_requested = True
+        self._seek_target = None
+        await self.clear_queue()
+        self._interrupt_current()
+
+        task = self._loop_task
+        if task and not task.done() and task is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(task, timeout=3)
+            except asyncio.TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            except asyncio.CancelledError:
+                pass
+
+        self._playing = False
+        self._current_track = None
+        self._position_started_at = None
+        log.info("Playback stopped and queue cleared")
+
+    # ── Playback controls ────────────────────────────────────────
+
+    async def set_volume(self, vol: int) -> None:
+        self.volume = max(0, min(100, vol))
+        if not IS_WINDOWS:
+            subprocess.run(
+                ["pactl", "set-sink-volume", PULSE_SINK, f"{self.volume}%"],
+                check=False,
+            )
+
+    def current_track(self) -> dict | None:
+        return self._current_track
+
+    def current_position(self) -> float:
+        position = self._position_base
+        if self._position_started_at is not None:
+            position += max(0.0, time.monotonic() - self._position_started_at)
+        duration = float((self._current_track or {}).get("duration") or 0)
+        return min(position, duration) if duration > 0 else position
+
+    async def seek(self, seconds: float, *, relative: bool = False) -> float:
+        if self._current_track is None:
+            raise ValueError("当前没有播放。")
+        target = self.current_position() + seconds if relative else seconds
+        duration = float(self._current_track.get("duration") or 0)
+        if duration > 0:
+            target = min(target, max(0.0, duration - 0.1))
+        target = max(0.0, target)
+
+        self._seek_target = target
+        self._skip_requested = False
+        self._interrupt_current()
+        log.info("Seek requested: %.1fs", target)
+        return target
+
+    def _interrupt_current(self) -> None:
+        self._track_abort.set()
+        proc = self._current_process
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    # ── Single worker ────────────────────────────────────────────
+
+    async def _play_loop(self) -> None:
+        log.info("Play loop started, queue=%d", len(self.queue))
+        try:
+            while self.queue and not self._stop_requested:
+                track = self.queue.pop(0)
+                self._current_track = track
+                self._skip_requested = False
+                self._seek_target = None
+                start_at = 0.0
+                log.info("Playing: %s (queue=%d left)", track.get("title", "?"), len(self.queue))
+
+                try:
+                    while not self._stop_requested and not self._skip_requested:
+                        self._track_abort.clear()
+                        self._position_base = start_at
+                        self._position_started_at = None
+                        try:
+                            timeout = min(
+                                MAX_TRACK_SECONDS,
+                                max(600, int(track.get("duration") or 0) + 120),
+                            )
+                            await asyncio.wait_for(
+                                self._play_track(track, start_at=start_at),
+                                timeout=timeout,
+                            )
+                        except asyncio.TimeoutError:
+                            log.warning("Track timed out: %s", track.get("title", "?"))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            log.exception("Playback error for %s: %s", track.get("title", "?"), exc)
+
+                        if self._stop_requested or self._skip_requested:
+                            break
+                        if self._seek_target is not None:
+                            start_at = self._seek_target
+                            self._seek_target = None
+                            continue
+                        break
+                finally:
+                    self._interrupt_current()
+                    self._position_started_at = None
+                    self._delete_download(track)
+                    self._current_track = None
+                    self._skip_requested = False
+                    self._seek_target = None
+        finally:
+            self._current_track = None
+            self._playing = False
+            self._position_started_at = None
+            if asyncio.current_task() is self._loop_task:
+                self._loop_task = None
+            log.info("Play loop ended, queue=%d", len(self.queue))
+
+    def _delete_download(self, track: dict) -> None:
+        path = track.get("local_path")
+        if path and not track.get("_is_local"):
+            delete_track_file(path)
+
+    async def _resolve_source(self, track: dict) -> str:
+        local_path = track.get("local_path")
+        if local_path and os.path.exists(local_path):
+            return local_path
+
+        source_name = track.get("source")
+        source_id = track.get("source_id") or track.get("url_id")
+        resolved_at = float(track.get("_url_resolved_at") or 0)
+        if source_name in {"netease", "tencent"} and source_id:
+            if track.get("url") and time.time() - resolved_at < FRESH_URL_SECONDS:
+                return track["url"]
+            from sources.netease import get_url_by_source
+
+            url = await get_url_by_source(source_name, str(source_id))
+            track["url"] = url
+            track["_url_resolved_at"] = time.time()
+            return url
+
+        webpage_url = track.get("webpage_url")
+        if webpage_url and not track.get("local_path"):
+            try:
+                return await asyncio.wait_for(re_resolve(webpage_url), timeout=YT_DLP_TIMEOUT)
+            except Exception as exc:
+                if not track.get("url"):
+                    raise
+                log.warning("URL refresh failed, using queued URL: %s", exc)
+
+        url = track.get("url")
+        if not url:
+            raise ValueError("曲目没有可播放地址")
+        return url
+
+    async def _play_track(self, track: dict, start_at: float = 0.0) -> None:
+        source = await self._resolve_source(track)
+        log.info("Source ready: %s (start=%.1fs)", track.get("title", "?"), start_at)
+        if IS_WINDOWS:
+            await self._play_windows(source, track, start_at)
+        else:
+            await self._play_linux(source, track, start_at)
+
+    def _ffmpeg_input_args(self, source: str, start_at: float) -> list[str]:
+        args: list[str] = []
+        if source.lower().startswith(("http://", "https://")):
+            args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        if start_at > 0:
+            args += ["-ss", f"{start_at:.3f}"]
+        args += ["-i", source]
+        return args
+
+    async def _play_windows(self, source: str, track: dict, start_at: float = 0.0) -> None:
+        import numpy as np
+        import sounddevice as sd
+
+        device_id = _find_output_device()
+        if device_id is None:
+            raise RuntimeError("找不到虚拟音频输出设备")
+
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "warning"]
+        cmd += self._ffmpeg_input_args(source, start_at)
+        cmd += [
+            "-acodec", "pcm_s16le", "-ar", str(OUT_SAMPLE_RATE),
+            "-ac", str(OUT_CHANNELS), "-af", f"volume={self.volume / 100}",
+            "-f", "s16le", "pipe:1",
+        ]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc: subprocess.Popen | None = None
+        reader: threading.Thread | None = None
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.Popen,
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=os.environ.copy(),
+                creationflags=creationflags,
+            )
+            self._current_process = proc
+            self._position_base = start_at
+            self._position_started_at = time.monotonic()
+
+            chunk_bytes = CHUNK_FRAMES * OUT_CHANNELS * 2
+            data_q: _queue.Queue[bytes] = _queue.Queue(maxsize=32)
+            read_done = threading.Event()
+
+            def _reader() -> None:
+                try:
+                    while not self._track_abort.is_set():
+                        data = proc.stdout.read(chunk_bytes)
+                        if not data:
+                            break
+                        while not self._track_abort.is_set():
+                            try:
+                                data_q.put(data, timeout=0.2)
+                                break
+                            except _queue.Full:
+                                continue
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    read_done.set()
+
+            reader = threading.Thread(target=_reader, name="musicbot-ffmpeg-reader", daemon=True)
+            reader.start()
+
+            def _stream() -> None:
+                with sd.OutputStream(
+                    device=device_id,
+                    samplerate=OUT_SAMPLE_RATE,
+                    channels=OUT_CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_FRAMES,
+                ) as stream:
+                    while not self._track_abort.is_set():
+                        try:
+                            data = data_q.get(timeout=0.2)
+                        except _queue.Empty:
+                            if read_done.is_set():
+                                break
+                            continue
+                        audio = np.frombuffer(data, dtype=np.int16)
+                        if audio.size:
+                            stream.write(audio.reshape(-1, OUT_CHANNELS))
+
+            await asyncio.to_thread(_stream)
+            await asyncio.to_thread(proc.wait)
+        finally:
+            self._track_abort.set()
+            await self._cleanup_process(proc)
+            if reader:
+                await asyncio.to_thread(reader.join, 1.0)
+            if self._current_process is proc:
+                self._current_process = None
+
+    async def _play_linux(self, source: str, track: dict, start_at: float = 0.0) -> None:
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "warning"]
+        cmd += self._ffmpeg_input_args(source, start_at)
+        cmd += [
+            "-acodec", "pcm_f32le", "-ar", str(OUT_SAMPLE_RATE),
+            "-ac", str(OUT_CHANNELS), "-af", f"volume={self.volume / 100}",
+            "-f", "pulse", "-buffer_duration", "5000", PULSE_SINK,
+        ]
+        env = os.environ.copy()
+        env.setdefault("PULSE_SERVER", "unix:/tmp/pulse/native")
+        proc: subprocess.Popen | None = None
+        try:
+            proc = await asyncio.to_thread(subprocess.Popen, cmd, env=env)
+            self._current_process = proc
+            self._position_base = start_at
+            self._position_started_at = time.monotonic()
+            await asyncio.to_thread(proc.wait)
+        finally:
+            self._track_abort.set()
+            await self._cleanup_process(proc)
+            if self._current_process is proc:
+                self._current_process = None
+
+    async def _cleanup_process(self, proc: subprocess.Popen | None) -> None:
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=2)
+            except (asyncio.TimeoutError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                await asyncio.to_thread(proc.wait)
+            except OSError:
+                pass
+        for stream in (proc.stdout, proc.stderr, proc.stdin):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass

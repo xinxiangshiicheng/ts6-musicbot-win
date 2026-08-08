@@ -1,0 +1,762 @@
+"""
+Chat command dispatcher.
+
+Commands:
+  !play <query|URL|BV号>     智能播放（自动识别来源、链接、歌单）
+  !bili <BV号> [all|p2|p3]   播放B站视频，all=全部分P，p2=第2P
+  !search <关键词> [source]  搜索网易云/QQ音乐
+  !pick <序号>               选择搜索结果
+  !playlist <链接/ID>        解析网易云歌单
+  !local [关键词]            列出/搜索本地音乐
+  !vip                       查看VIP登录状态
+  !skip                      跳过当前曲目
+  !stop                      停止播放并清空队列
+  !queue                     显示播放队列
+  !queue remove <序号>       移除队列中的歌曲
+  !queue clear               清空队列
+  !queue move <序号> <位置>  移动歌曲位置
+  !np                        显示当前播放
+  !vol <0-100>               调整音量
+  !seek <秒|mm:ss>           跳到指定进度
+  !forward [秒] / !back [秒] 快进/后退（默认30秒）
+  !lyric                     显示当前歌曲歌词
+  !move <channel>            移动机器人到其他频道
+  !help                      显示帮助信息
+"""
+
+import logging
+import os
+from audio.player import AudioPlayer
+from audio.resolver import resolve, download_track
+from ts6.webquery import WebQueryClient
+
+log = logging.getLogger(__name__)
+
+BOT_NICKNAME: str | None = None
+
+_search_results: dict = {}
+_local_search_results: dict = {}
+_playlist_cache: dict = {}  # {sender: (name, tracks)}
+_selection_context: dict = {}  # {sender: ('search'|'playlist'|'local', tracks)}
+_local_tracks: list | None = None
+
+
+class CommandParser:
+    def __init__(self, player: AudioPlayer, ts_client: WebQueryClient,
+                 listener=None):
+        self.player = player
+        self.ts = ts_client
+        self.listener = listener
+        self.default_source = os.getenv("DEFAULT_MUSIC_SOURCE", "netease")
+
+    async def handle(self, sender: str, message: str) -> None:
+        msg = message.strip()
+        # Support !, ！(full-width), and / as command prefixes
+        if not msg:
+            return
+        first = msg[0]
+        if first not in ('!', '！', '/'):
+            return
+        if sender == BOT_NICKNAME:
+            return
+
+        # Strip prefix (handle multi-byte ！ correctly)
+        if first == '！':
+            cmd_body = msg[len('！'):]
+        else:
+            cmd_body = msg[1:]
+
+        parts = cmd_body.strip().split(maxsplit=1)
+        if not parts:
+            return
+        cmd = "!" + parts[0].lower()
+        args = parts[1] if len(parts) > 1 else ""
+
+        handlers = {
+            "!play": self._cmd_play,
+            "!bili": self._cmd_bili,
+            "!search": self._cmd_search,
+            "!pick": self._cmd_pick,
+            "!playlist": self._cmd_playlist,
+            "!local": self._cmd_local,
+            "!vip": self._cmd_vip,
+            "!skip": self._cmd_skip,
+            "!stop": self._cmd_stop,
+            "!queue": self._cmd_queue,
+            "!np": self._cmd_np,
+            "!vol": self._cmd_vol,
+            "!seek": self._cmd_seek,
+            "!forward": self._cmd_forward,
+            "!ff": self._cmd_forward,
+            "!back": self._cmd_back,
+            "!rewind": self._cmd_back,
+            "!lyric": self._cmd_lyric,
+            "!move": self._cmd_move,
+            "!netstats": self._cmd_netstats,
+            "!help": self._cmd_help,
+        }
+
+        handler = handlers.get(cmd)
+        if handler:
+            await handler(sender, args)
+
+    # ── 智能播放 ──────────────────────────────────────────────────
+
+    async def _cmd_play(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message("用法: !play <搜索词/URL/BV号/本地文件名>")
+            return
+
+        from sources.bilibili import is_bilibili_input, download_bilibili
+        from sources.netease import is_netease_playlist
+
+        await self.ts.send_channel_message(f"正在解析: {args}...")
+
+        try:
+            # 1. NetEase playlist
+            if is_netease_playlist(args):
+                await self._handle_netease_playlist(sender, args)
+                return
+
+            # 2. Bilibili
+            if is_bilibili_input(args):
+                track, local_path = await download_bilibili(args, self._make_progress_cb())
+                track['local_path'] = local_path
+                mins, secs = divmod(track['duration'], 60)
+                pos = await self.player.enqueue(track)
+                await self.ts.send_channel_message(
+                    f"[{pos}] {track['title']} ({mins}:{secs:02d}) - Bilibili - {sender}"
+                )
+                return
+
+            # 3. Local file
+            local_track = self._try_find_local(args, sender)
+            if local_track:
+                track_dict = local_track.to_track_dict()
+                mins, secs = divmod(int(local_track.duration), 60)
+                pos = await self.player.enqueue(track_dict)
+                await self.ts.send_channel_message(
+                    f"[{pos}] {local_track.title} ({mins}:{secs:02d}) - 本地 - {sender}"
+                )
+                return
+
+            # 4. yt-dlp (YouTube, etc.) or keyword search
+            track = await resolve(args)
+            mins, secs = divmod(track["duration"], 60)
+            await self.ts.send_channel_message(
+                f"找到: {track['title']} ({mins}:{secs:02d}) — 下载中..."
+            )
+            local_path = await download_track(track, self._make_progress_cb())
+            track = {**track, "local_path": local_path}
+            pos = await self.player.enqueue(track)
+            await self.ts.send_channel_message(
+                f"[{pos}] {track['title']} ({mins}:{secs:02d}) - {sender}"
+            )
+        except Exception as e:
+            await self.ts.send_channel_message(f"播放失败: {e}")
+
+    async def _handle_netease_playlist(self, sender: str, url: str) -> None:
+        """Parse and enqueue a NetEase playlist."""
+        from sources.netease import extract_playlist_id, get_playlist_tracks
+
+        playlist_id = await extract_playlist_id(url)
+        if not playlist_id:
+            await self.ts.send_channel_message("无法解析歌单ID。")
+            return
+
+        limit = max(1, min(500, int(os.getenv("NETEASE_PLAYLIST_LIMIT", "200"))))
+        name, tracks = await get_playlist_tracks(playlist_id, limit=limit)
+        if not tracks:
+            await self.ts.send_channel_message(f"歌单 \"{name}\" 为空。")
+            return
+
+        _playlist_cache[sender] = (name, tracks)
+        _selection_context[sender] = ('playlist', tracks)
+        total_dur = sum(t.duration for t in tracks)
+        mins, secs = divmod(total_dur, 60)
+
+        # Show first 10 tracks
+        lines = []
+        for i, t in enumerate(tracks[:10]):
+            m, s = divmod(t.duration, 60)
+            lines.append(f"{i+1}. {t.name} - {t.artist} ({m}:{s:02d})")
+        if len(tracks) > 10:
+            lines.append(f"... 共 {len(tracks)} 首 ({mins}分{secs:02d}秒)")
+
+        await self.ts.send_channel_message(
+            f"[歌单] {name} ({len(tracks)}首, {mins}分{secs:02d}秒)\n" +
+            "\n".join(lines) +
+            f"\n\n发送 !pick <序号> 播放单首，或 !pick all 全部加入队列"
+        )
+
+    async def _cmd_playlist(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message("用法: !playlist <网易云歌单链接/ID>")
+            return
+        try:
+            await self._handle_netease_playlist(sender, args)
+        except Exception as e:
+            await self.ts.send_channel_message(f"歌单解析失败: {e}")
+
+    # ── Bilibili 直接播放 ─────────────────────────────────────────
+
+    async def _cmd_bili(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message(
+                "用法: !bili <BV号> [选项]\n"
+                "选项: 空=默认P1, all=全部分P, p2=第2P, p3=第3P..."
+            )
+            return
+
+        from sources.bilibili import is_bilibili_input, download_bilibili, get_bilibili_pages
+
+        parts = args.strip().split()
+        bvid_input = parts[0]
+        option = parts[1].lower() if len(parts) > 1 else ""
+
+        if not is_bilibili_input(bvid_input):
+            await self.ts.send_channel_message(f"不是有效的Bilibili视频: {bvid_input}")
+            return
+
+        try:
+            # Get page list
+            pages = await get_bilibili_pages(bvid_input)
+
+            if option == "all":
+                # Play all parts
+                await self.ts.send_channel_message(
+                    f"正在加入全部 {len(pages)} 个分P..."
+                )
+                for i, p in enumerate(pages):
+                    page_url = f"{bvid_input}?p={p['page']}"
+                    track, local_path = await download_bilibili(page_url)
+                    track['local_path'] = local_path
+                    pos = await self.player.enqueue(track)
+                    m, s = divmod(p['duration'], 60)
+                    await self.ts.send_channel_message(
+                        f"[{pos}] P{p['page']}: {p['part']} ({m}:{s:02d})"
+                    )
+                await self.ts.send_channel_message(f"已加入 {len(pages)} 个分P到队列。")
+                return
+
+            elif option.startswith("p") and option[1:].isdigit():
+                # Play specific part
+                page_num = int(option[1:])
+                page_url = f"{bvid_input}?p={page_num}"
+                await self.ts.send_channel_message(f"正在解析 P{page_num}...")
+                track, local_path = await download_bilibili(page_url, self._make_progress_cb())
+                track['local_path'] = local_path
+                mins, secs = divmod(track['duration'], 60)
+                pos = await self.player.enqueue(track)
+                await self.ts.send_channel_message(
+                    f"[{pos}] {track['title']} ({mins}:{secs:02d}) - Bilibili P{page_num} - {sender}"
+                )
+                return
+
+            else:
+                # Default: play first part
+                if len(pages) > 1:
+                    page_list = ", ".join([f"P{p['page']}" for p in pages[:5]])
+                    if len(pages) > 5:
+                        page_list += f" ... (共{len(pages)}P)"
+                    await self.ts.send_channel_message(
+                        f"多P视频 ({len(pages)}P): {page_list}\n"
+                        f"正在播放 P1，用 !bili {bvid_input} all 全部播放"
+                    )
+                track, local_path = await download_bilibili(bvid_input, self._make_progress_cb())
+                track['local_path'] = local_path
+                mins, secs = divmod(track['duration'], 60)
+                pos = await self.player.enqueue(track)
+                await self.ts.send_channel_message(
+                    f"[{pos}] {track['title']} ({mins}:{secs:02d}) - Bilibili - {sender}"
+                )
+        except Exception as e:
+            await self.ts.send_channel_message(f"Bilibili 播放失败: {e}")
+
+    # ── 本地文件查找 ──────────────────────────────────────────────
+
+    def _try_find_local(self, args: str, sender: str):
+        from sources.local import scan_music_dir, search_local, get_track_by_index
+        global _local_tracks
+
+        try:
+            idx = int(args)
+            cached = _local_search_results.get(sender) or _local_tracks
+            if cached:
+                return get_track_by_index(cached, idx)
+        except ValueError:
+            pass
+
+        if _local_tracks is None:
+            _local_tracks = scan_music_dir()
+        if not _local_tracks:
+            return None
+
+        args_lower = args.lower().strip()
+        for t in _local_tracks:
+            if t.filename.lower() == args_lower or t.filename.lower().startswith(args_lower):
+                return t
+
+        results = search_local(_local_tracks, args)
+        if len(results) == 1:
+            return results[0]
+        elif len(results) > 1:
+            _local_search_results[sender] = results
+            _selection_context[sender] = ('local', results)
+            return None
+        return None
+
+    # ── 本地音乐 ──────────────────────────────────────────────────
+
+    async def _cmd_local(self, sender: str, args: str) -> None:
+        from sources.local import scan_music_dir, search_local, ensure_music_dir
+        global _local_tracks
+
+        music_dir = ensure_music_dir()
+        if _local_tracks is None:
+            _local_tracks = scan_music_dir()
+
+        if not _local_tracks:
+            await self.ts.send_channel_message(
+                f"本地音乐目录为空: {os.path.abspath(music_dir)}\n"
+                f"请将音频文件放入该目录。"
+            )
+            return
+
+        if args:
+            results = search_local(_local_tracks, args)
+            if not results:
+                await self.ts.send_channel_message(f"未找到匹配 \"{args}\" 的本地音乐。")
+                return
+            _local_search_results[sender] = results
+            lines = []
+            for i, t in enumerate(results[:20]):
+                mins, secs = divmod(int(t.duration), 60)
+                artist_str = f" - {t.artist}" if t.artist else ""
+                lines.append(f"{i+1}. {t.title}{artist_str} ({mins}:{secs:02d})")
+            await self.ts.send_channel_message(
+                f"[本地] 搜索 \"{args}\":\n" + "\n".join(lines) +
+                f"\n\n发送 !play <序号> 播放"
+            )
+        else:
+            _local_search_results[sender] = _local_tracks
+            _selection_context[sender] = ('local', _local_tracks)
+            lines = []
+            for i, t in enumerate(_local_tracks[:30]):
+                mins, secs = divmod(int(t.duration), 60)
+                artist_str = f" - {t.artist}" if t.artist else ""
+                lines.append(f"{i+1}. {t.title}{artist_str} ({mins}:{secs:02d})")
+            total = len(_local_tracks)
+            showing = min(30, total)
+            header = f"[本地] 共 {total} 首，显示前 {showing} 首:"
+            if total > 30:
+                header += f"\n使用 !local <关键词> 搜索更多"
+            await self.ts.send_channel_message(
+                header + "\n" + "\n".join(lines) +
+                f"\n\n发送 !play <序号> 播放"
+            )
+
+    # ── VIP 状态 ──────────────────────────────────────────────────
+
+    async def _cmd_vip(self, sender: str, args: str) -> None:
+        lines = []
+        try:
+            from sources.bilibili import check_vip_status, _get_sessdata
+            import aiohttp
+            if _get_sessdata():
+                async with aiohttp.ClientSession() as s:
+                    is_vip = await check_vip_status(s)
+                lines.append(f"Bilibili: {'大会员' if is_vip else 'SESSDATA无效/非大会员'}")
+            else:
+                lines.append("Bilibili: 未配置 (访客)")
+        except Exception:
+            lines.append("Bilibili: 检查失败")
+
+        try:
+            from sources.netease import check_netease_vip, _get_music_u
+            if _get_music_u():
+                is_vip = await check_netease_vip()
+                if is_vip:
+                    lines.append("网易云: VIP (FLAC/320kbps)")
+                else:
+                    lines.append("网易云: cookie有效，非VIP (128kbps)")
+            else:
+                lines.append("网易云: 未配置 (访客)")
+        except Exception as e:
+            lines.append(f"网易云: 检查失败 ({e})")
+
+        await self.ts.send_channel_message("VIP 状态:\n" + "\n".join(lines))
+
+    # ── 搜索 ──────────────────────────────────────────────────────
+
+    async def _cmd_search(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message(
+                f"用法: !search <关键词> [source]\n"
+                f"source: netease / tencent (默认: {self.default_source})"
+            )
+            return
+
+        parts = args.rsplit(maxsplit=1)
+        query = parts[0]
+        source = self.default_source
+        if len(parts) > 1 and parts[1].lower() in {'netease', 'tencent'}:
+            source = parts[1].lower()
+            query = parts[0]
+
+        await self.ts.send_channel_message(f"搜索 {source}: {query}...")
+        try:
+            from sources.netease import search_music
+            tracks = await search_music(query, source, page=1, count=10)
+            if not tracks:
+                await self.ts.send_channel_message("未找到结果。")
+                return
+            _search_results[sender] = tracks
+            _selection_context[sender] = ('search', tracks)
+            lines = []
+            for i, t in enumerate(tracks):
+                mins, secs = divmod(t.duration, 60)
+                badge = " [VIP]" if getattr(t, 'requires_vip', False) else ""
+                lines.append(f"{i+1}. {t.name} - {t.artist} ({mins}:{secs:02d}){badge}")
+            source_name = "网易云" if source == "netease" else "QQ音乐"
+            await self.ts.send_channel_message(
+                f"[{source_name}]\n" + "\n".join(lines) +
+                f"\n\n发送 !pick <序号> 播放"
+            )
+        except Exception as e:
+            await self.ts.send_channel_message(f"搜索失败: {e}")
+
+    # ── 选择结果 ──────────────────────────────────────────────────
+
+    async def _cmd_pick(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message("用法: !pick <序号> 或 !pick all (歌单)")
+            return
+
+        # pick all from playlist
+        if args.strip().lower() == 'all':
+            await self._pick_all_playlist(sender)
+            return
+
+        selection = _selection_context.get(sender)
+        if not selection:
+            await self.ts.send_channel_message("没有搜索结果。请先 !search 或 !local。")
+            return
+
+        try:
+            kind, tracks = selection
+            idx = int(args) - 1
+            if idx < 0 or idx >= len(tracks):
+                await self.ts.send_channel_message(f"序号无效。请输入 1-{len(tracks)}")
+                return
+            track = tracks[idx]
+            if kind == 'local':
+                track_dict = track.to_track_dict()
+                mins, secs = divmod(int(track.duration), 60)
+                pos = await self.player.enqueue(track_dict)
+                await self.ts.send_channel_message(
+                    f"[{pos}] {track.title} ({mins}:{secs:02d}) - 本地 - {sender}"
+                )
+            else:
+                await self._enqueue_music_track(track, sender)
+        except ValueError:
+            await self.ts.send_channel_message("请输入数字序号。")
+        except Exception as e:
+            await self.ts.send_channel_message(f"播放失败: {e}")
+
+    async def _pick_all_playlist(self, sender: str) -> None:
+        """Enqueue all tracks from cached playlist."""
+        playlist = _playlist_cache.get(sender)
+        selection = _selection_context.get(sender)
+        if not playlist or not selection or selection[0] != 'playlist':
+            await self.ts.send_channel_message("没有歌单。请先用 !play 发送歌单链接。")
+            return
+
+        name, tracks = playlist
+        await self.ts.send_channel_message(f"正在加入歌单 \"{name}\" ({len(tracks)}首)...")
+
+        queue_tracks = [self._music_track_dict(t) for t in tracks if t.playable]
+        count = await self.player.enqueue_many(queue_tracks)
+        unavailable = len(tracks) - len(queue_tracks)
+        suffix = f"，跳过 {unavailable} 首无版权曲目" if unavailable else ""
+        await self.ts.send_channel_message(f"已加入 {count}/{len(tracks)} 首到队列{suffix}。")
+
+    @staticmethod
+    def _music_track_dict(track, url: str = "") -> dict:
+        source_id = track.url_id or track.id
+        if track.source == 'netease':
+            webpage_url = f"https://music.163.com/#/song?id={track.id}"
+        else:
+            webpage_url = f"https://y.qq.com/n/ryqq/songDetail/{source_id}"
+        result = {
+            'url': url,
+            'title': track.name,
+            'duration': track.duration,
+            'webpage_url': webpage_url,
+            'uploader': track.artist,
+            'source': track.source,
+            'source_id': str(source_id),
+            'track_id': str(track.id),
+            'requires_vip': bool(getattr(track, 'requires_vip', False)),
+        }
+        if url:
+            import time
+            result['_url_resolved_at'] = time.time()
+        return result
+
+    async def _enqueue_music_track(self, track, sender: str) -> None:
+        """Validate a NetEase/QQ track, then enqueue it for lazy refresh."""
+        await self.ts.send_channel_message(f"正在获取: {track.display()}...")
+        from sources.netease import get_url
+        url = await get_url(track)
+        track_dict = self._music_track_dict(track, url)
+        pos = await self.player.enqueue(track_dict)
+        mins, secs = divmod(track.duration, 60)
+        await self.ts.send_channel_message(
+            f"[{pos}] {track.name} - {track.artist} ({mins}:{secs:02d}) - {sender}"
+        )
+
+    # ── 歌词 ──────────────────────────────────────────────────────
+
+    async def _cmd_lyric(self, sender: str, args: str) -> None:
+        track = self.player.current_track()
+        if not track or track.get('source') != 'netease' or not track.get('track_id'):
+            await self.ts.send_channel_message("当前曲目没有可用的网易云歌词。")
+            return
+        try:
+            from sources.netease import get_lyric_netease
+            lyric = await get_lyric_netease(track['track_id'])
+            if not lyric:
+                raise ValueError("空歌词")
+            lines = lyric.strip().split('\n')[:30]
+            await self.ts.send_channel_message("歌词:\n" + "\n".join(lines))
+        except Exception as e:
+            await self.ts.send_channel_message(f"歌词获取失败: {e}")
+
+    # ── 播放控制 ──────────────────────────────────────────────────
+
+    async def _cmd_skip(self, sender: str, _: str) -> None:
+        skipped = await self.player.skip()
+        if skipped:
+            await self.ts.send_channel_message(f"{sender} 跳过了当前曲目。")
+        else:
+            await self.ts.send_channel_message("当前没有可跳过的曲目。")
+
+    async def _cmd_stop(self, sender: str, _: str) -> None:
+        await self.player.stop()
+        await self.ts.send_channel_message(f"{sender} 停止了播放。")
+
+    async def _cmd_np(self, sender: str, _: str) -> None:
+        track = self.player.current_track()
+        if track:
+            duration = int(track.get("duration") or 0)
+            position = int(self.player.current_position())
+            pm, ps = divmod(position, 60)
+            mins, secs = divmod(duration, 60)
+            await self.ts.send_channel_message(
+                f"正在播放: {track['title']} ({pm}:{ps:02d} / {mins}:{secs:02d})"
+            )
+        else:
+            await self.ts.send_channel_message("当前没有播放。")
+
+    async def _cmd_vol(self, sender: str, args: str) -> None:
+        try:
+            vol = int(args)
+            await self.player.set_volume(vol)
+            await self.ts.send_channel_message(f"音量: {self.player.volume}%")
+        except ValueError:
+            await self.ts.send_channel_message("用法: !vol <0-100>")
+
+    @staticmethod
+    def _parse_time(value: str) -> float:
+        value = value.strip()
+        sign = -1 if value.startswith('-') else 1
+        if value.startswith(('+', '-')):
+            value = value[1:]
+        if ':' not in value:
+            return sign * float(value)
+        parts = value.split(':')
+        if len(parts) not in (2, 3):
+            raise ValueError
+        total = 0.0
+        for part in parts:
+            total = total * 60 + float(part)
+        return sign * total
+
+    @staticmethod
+    def _fmt_time(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        mins, secs = divmod(seconds, 60)
+        hours, mins = divmod(mins, 60)
+        return f"{hours}:{mins:02d}:{secs:02d}" if hours else f"{mins}:{secs:02d}"
+
+    async def _cmd_seek(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message("用法: !seek <秒|mm:ss|+秒|-秒>")
+            return
+        try:
+            relative = args.strip().startswith(('+', '-'))
+            target = await self.player.seek(self._parse_time(args), relative=relative)
+            await self.ts.send_channel_message(f"已跳转到 {self._fmt_time(target)}。")
+        except (ValueError, TypeError) as e:
+            await self.ts.send_channel_message(str(e) if str(e) else "用法: !seek <秒|mm:ss|+秒|-秒>")
+
+    async def _cmd_forward(self, sender: str, args: str) -> None:
+        try:
+            seconds = abs(self._parse_time(args or "30"))
+            target = await self.player.seek(seconds, relative=True)
+            await self.ts.send_channel_message(f"快进 {self._fmt_time(seconds)}，当前 {self._fmt_time(target)}。")
+        except (ValueError, TypeError) as e:
+            await self.ts.send_channel_message(str(e) if str(e) else "用法: !forward [秒]")
+
+    async def _cmd_back(self, sender: str, args: str) -> None:
+        try:
+            seconds = abs(self._parse_time(args or "30"))
+            target = await self.player.seek(-seconds, relative=True)
+            await self.ts.send_channel_message(f"后退 {self._fmt_time(seconds)}，当前 {self._fmt_time(target)}。")
+        except (ValueError, TypeError) as e:
+            await self.ts.send_channel_message(str(e) if str(e) else "用法: !back [秒]")
+
+    # ── 队列管理 ──────────────────────────────────────────────────
+
+    async def _cmd_queue(self, sender: str, args: str) -> None:
+        if not args:
+            await self._show_queue()
+            return
+
+        parts = args.strip().split()
+        subcmd = parts[0].lower()
+
+        if subcmd == "remove" and len(parts) >= 2:
+            await self._queue_remove(parts[1])
+        elif subcmd == "clear":
+            await self._queue_clear(sender)
+        elif subcmd == "move" and len(parts) >= 3:
+            await self._queue_move(parts[1], parts[2])
+        else:
+            await self._show_queue()
+
+    async def _show_queue(self) -> None:
+        q = self.player.queue
+        current = self.player.current_track()
+        if not q and not current:
+            await self.ts.send_channel_message("播放队列为空。")
+            return
+        lines = []
+        for i, t in enumerate(q[:15]):
+            dur = t.get('duration', 0)
+            mins, secs = divmod(dur, 60)
+            lines.append(f"{i+1}. {t['title']} ({mins}:{secs:02d})")
+        if len(q) > 15:
+            lines.append(f"... 共 {len(q)} 首")
+        header = ""
+        if current:
+            cm, cs = divmod(current['duration'], 60)
+            header = f"正在播放: {current['title']} ({cm}:{cs:02d})\n\n"
+        if not q:
+            await self.ts.send_channel_message(header + "后续队列为空。")
+            return
+        await self.ts.send_channel_message(
+            header + "播放队列:\n" + "\n".join(lines) +
+            f"\n\n!queue remove <N> | !queue clear | !queue move <N> <M>"
+        )
+
+    async def _queue_remove(self, index_str: str) -> None:
+        try:
+            idx = int(index_str) - 1
+            if 0 <= idx < len(self.player.queue):
+                removed = await self.player.remove_queued(idx)
+                await self.ts.send_channel_message(
+                    f"已移除: {removed['title']}"
+                )
+            else:
+                await self.ts.send_channel_message(f"序号无效。")
+        except ValueError:
+            await self.ts.send_channel_message("用法: !queue remove <序号>")
+
+    async def _queue_clear(self, sender: str) -> None:
+        count = await self.player.clear_queue()
+        await self.ts.send_channel_message(f"{sender} 清空了播放队列（{count} 首）。")
+
+    async def _queue_move(self, from_str: str, to_str: str) -> None:
+        try:
+            fr = int(from_str) - 1
+            to = int(to_str) - 1
+            q = self.player.queue
+            if 0 <= fr < len(q) and 0 <= to < len(q):
+                item = await self.player.move_queued(fr, to)
+                await self.ts.send_channel_message(
+                    f"已移动: {item['title']} -> 位置 {to + 1}"
+                )
+            else:
+                await self.ts.send_channel_message("序号无效。")
+        except ValueError:
+            await self.ts.send_channel_message("用法: !queue move <序号> <目标位置>")
+
+    # ── 移动 ──────────────────────────────────────────────────────
+
+    async def _cmd_move(self, sender: str, args: str) -> None:
+        if not args:
+            await self.ts.send_channel_message("用法: !move <频道名>")
+            return
+        if not self.listener:
+            await self.ts.send_channel_message("移动功能不可用。")
+            return
+        await self.player.stop()
+        ok = await self.listener.move_to_channel(args)
+        if ok:
+            await self.ts.send_channel_message(f"{sender} 移动到 {args}。")
+        else:
+            await self.ts.send_channel_message(f"频道未找到: {args}")
+
+    # ── 网络统计 ──────────────────────────────────────────────────
+
+    async def _cmd_netstats(self, sender: str, _: str) -> None:
+        if not self.listener or not self.listener._session or not self.listener._chan:
+            await self.ts.send_channel_message("网络统计不可用。")
+            return
+        try:
+            ts_clid = await self.ts.get_own_client_id()
+            resp = await self.listener._session.cmd(
+                self.listener._chan, f"clientinfo clid={ts_clid}"
+            )
+            fields = {}
+            for token in resp.split():
+                if "=" in token:
+                    k, _, v = token.partition("=")
+                    fields[k] = v
+            conn_fields = {k: v for k, v in fields.items() if k.startswith("connection_")}
+            await self.ts.send_channel_message(str(conn_fields))
+        except Exception as e:
+            await self.ts.send_channel_message(f"获取统计失败: {e}")
+
+    # ── 帮助 ──────────────────────────────────────────────────────
+
+    async def _cmd_help(self, sender: str, _: str) -> None:
+        await self.ts.send_channel_message(
+            "命令列表:\n"
+            "!play <词/URL/BV/歌单链接> - 智能播放\n"
+            "!bili <BV> [all|p2] - B站视频(多P)\n"
+            "!search <词> [netease/tencent]\n"
+            "!pick <N> / !pick all - 选择/全部加入\n"
+            "!playlist <网易云链接/ID> - 解析歌单\n"
+            "!local [词] - 本地音乐\n"
+            "!vip - VIP状态\n"
+            "!skip | !stop | !np | !vol <0-100>\n"
+            "!seek <秒/mm:ss> | !forward [秒] | !back [秒]\n"
+            "!queue - 队列(支持 remove/clear/move)\n"
+            "!lyric - 歌词\n"
+                "!move <频道> | !help"
+            )
+
+    # ── Helper ────────────────────────────────────────────────────
+
+    def _make_progress_cb(self):
+        last_sent = [0]
+
+        async def on_progress(pct: int) -> None:
+            if pct - last_sent[0] >= 25 or pct == 100:
+                last_sent[0] = pct
+                await self.ts.send_channel_message(f"下载进度: {pct}%")
+
+        return on_progress

@@ -1,0 +1,142 @@
+import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
+from commands.parser import CommandParser
+import commands.parser as parser_module
+
+TRACK = {"title": "Never Gonna Give You Up", "url": "x", "duration": 213, "uploader": "Rick Astley", "webpage_url": "x"}
+
+
+@pytest.fixture
+def setup():
+    parser_module.BOT_NICKNAME = "testbot"
+    parser_module._search_results.clear()
+    parser_module._local_search_results.clear()
+    parser_module._playlist_cache.clear()
+    parser_module._selection_context.clear()
+    player = MagicMock()
+    player.enqueue = AsyncMock(return_value=1)
+    player.skip = AsyncMock()
+    player.stop = AsyncMock()
+    player.set_volume = AsyncMock()
+    player.seek = AsyncMock(return_value=30)
+    player.current_position = MagicMock(return_value=0)
+    player.remove_queued = AsyncMock()
+    player.clear_queue = AsyncMock(return_value=0)
+    player.move_queued = AsyncMock()
+    player.enqueue_many = AsyncMock(return_value=1)
+    player.volume = 85
+    player.queue = []
+    player.current_track = MagicMock(return_value=None)
+    ts = MagicMock()
+    ts.send_channel_message = AsyncMock()
+    return CommandParser(player, ts), player, ts
+
+
+@pytest.mark.asyncio
+async def test_non_command_ignored(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "hello world")
+    ts.send_channel_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bot_message_ignored(setup):
+    parser, player, ts = setup
+    await parser.handle("testbot", "!play something")
+    player.enqueue.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_play_resolves_and_enqueues(setup):
+    parser, player, ts = setup
+    with patch("commands.parser.resolve", AsyncMock(return_value=TRACK)), \
+         patch("commands.parser.download_track", AsyncMock(return_value="cache/test.mp3")):
+        await parser.handle("alice", "!play rick astley")
+    player.enqueue.assert_awaited_once()
+    assert ts.send_channel_message.call_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_play_without_args_sends_error(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!play")
+    ts.send_channel_message.assert_awaited_once()
+    assert "用法" in ts.send_channel_message.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_skip_delegates(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!skip")
+    player.skip.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_delegates(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!stop")
+    player.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_vol_valid(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!vol 70")
+    player.set_volume.assert_awaited_once_with(70)
+
+
+@pytest.mark.asyncio
+async def test_vol_invalid(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!vol abc")
+    ts.send_channel_message.assert_awaited_once()
+    assert "用法" in ts.send_channel_message.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_help_sends_message(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!help")
+    ts.send_channel_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_queue_empty(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!queue")
+    msg = ts.send_channel_message.call_args[0][0]
+    assert "空" in msg
+
+
+@pytest.mark.asyncio
+async def test_forward_defaults_to_30_seconds(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!forward")
+    player.seek.assert_awaited_once_with(30.0, relative=True)
+
+
+@pytest.mark.asyncio
+async def test_seek_parses_minutes_and_seconds(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!seek 1:30")
+    player.seek.assert_awaited_once_with(90.0, relative=False)
+
+
+@pytest.mark.asyncio
+async def test_pick_uses_latest_selection_instead_of_stale_local_cache(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    parser_module._local_search_results["alice"] = [MagicMock(title="stale local")]
+    selected = TrackInfo(
+        id="123", name="Fresh Result", artist="Artist", source="netease",
+        url_id="123", duration=180,
+    )
+    parser_module._selection_context["alice"] = ("search", [selected])
+
+    with patch("sources.netease.get_url", AsyncMock(return_value="https://example/audio.mp3")):
+        await parser.handle("alice", "!pick 1")
+
+    queued = player.enqueue.await_args.args[0]
+    assert queued["title"] == "Fresh Result"
+    assert queued["source_id"] == "123"
