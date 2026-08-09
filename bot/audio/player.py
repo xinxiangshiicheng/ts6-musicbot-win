@@ -24,18 +24,26 @@ log = logging.getLogger(__name__)
 
 IS_WINDOWS = platform.system() == "Windows"
 OUT_SAMPLE_RATE = 48000
-OUT_CHANNELS = 1
-CHUNK_FRAMES = 4096
+OUT_CHANNELS = max(1, min(2, int(os.getenv("AUDIO_CHANNELS", "2" if IS_WINDOWS else "1"))))
+CHUNK_FRAMES = max(240, int(os.getenv("AUDIO_BLOCK_FRAMES", "960")))  # 20 ms at 48 kHz
 YT_DLP_TIMEOUT = 15
 MAX_TRACK_SECONDS = int(os.getenv("MAX_TRACK_SECONDS", "21600"))  # 6 hours
 FRESH_URL_SECONDS = 90
+AUDIO_DEVICE_RETRY_ATTEMPTS = max(1, int(os.getenv("AUDIO_DEVICE_RETRY_ATTEMPTS", "15")))
+AUDIO_DEVICE_RETRY_DELAY = max(0.2, float(os.getenv("AUDIO_DEVICE_RETRY_DELAY", "2")))
+
+
+class AudioDeviceUnavailable(RuntimeError):
+    """The Windows output endpoint disappeared or was invalidated."""
 
 if IS_WINDOWS:
     AUDIO_DEVICE = os.getenv("AUDIO_DEVICE", "CABLE Input (VB-Audio Virtual Cable)")
     _sd_output_device = None
 
-    def _find_output_device():
+    def _find_output_device(*, refresh: bool = False):
         global _sd_output_device
+        if refresh:
+            _sd_output_device = None
         if _sd_output_device is not None:
             return _sd_output_device
         try:
@@ -43,20 +51,39 @@ if IS_WINDOWS:
 
             configured = AUDIO_DEVICE.strip().lower()
             devices = sd.query_devices()
+            hostapis = sd.query_hostapis()
+            candidates: list[tuple[int, int]] = []
             for i, device in enumerate(devices):
                 name = str(device["name"]).lower()
                 if device["max_output_channels"] <= 0:
                     continue
-                if configured and configured in name:
-                    _sd_output_device = i
-                    break
-                if "cable" in name and "input" in name:
-                    _sd_output_device = i
-                    break
+                exact = bool(configured and configured in name)
+                cable_fallback = "cable" in name and "input" in name
+                if not exact and not cable_fallback:
+                    continue
+                host_name = str(hostapis[device["hostapi"]]["name"])
+                score = 100 if exact else 50
+                if "wasapi" in host_name.lower():
+                    score += 1000
+                if int(float(device["default_samplerate"])) == OUT_SAMPLE_RATE:
+                    score += 100
+                if int(device["max_output_channels"]) == OUT_CHANNELS:
+                    score += 20
+                candidates.append((score, i))
+            if candidates:
+                _sd_output_device = max(candidates)[1]
             if _sd_output_device is None:
                 _sd_output_device = sd.default.device[1]
-            log.info("Audio output device #%s: %s", _sd_output_device,
-                     devices[_sd_output_device]["name"])
+            selected = devices[_sd_output_device]
+            host_name = hostapis[selected["hostapi"]]["name"]
+            log.info(
+                "Audio output device #%s: %s [%s, %.0fHz, maxch=%s]",
+                _sd_output_device,
+                selected["name"],
+                host_name,
+                selected["default_samplerate"],
+                selected["max_output_channels"],
+            )
             return _sd_output_device
         except Exception as exc:
             log.error("Audio output device unavailable: %s", exc)
@@ -85,6 +112,7 @@ class AudioPlayer:
 
         self._position_base = 0.0
         self._position_started_at: float | None = None
+        self.output_underflows = 0
 
     # ── Queue lifecycle ──────────────────────────────────────────
 
@@ -392,12 +420,58 @@ class AudioPlayer:
         return args
 
     async def _play_windows(self, source: str, track: dict, start_at: float = 0.0) -> None:
+        """Play through VB-CABLE and survive Windows endpoint invalidation.
+
+        RDP disconnect/reconnect invalidates WASAPI handles even though the
+        VB-CABLE PnP device itself remains installed.  Re-enumerate the device
+        and resume near the last position instead of dropping the whole track.
+        """
+        import sounddevice as sd
+
+        resume_at = start_at
+        for attempt in range(1, AUDIO_DEVICE_RETRY_ATTEMPTS + 1):
+            self._track_abort.clear()
+            self._position_base = resume_at
+            self._position_started_at = None
+            try:
+                await self._play_windows_once(source, track, resume_at)
+                return
+            except (AudioDeviceUnavailable, sd.PortAudioError) as exc:
+                if (
+                    self._stop_requested
+                    or self._skip_requested
+                    or self._paused
+                    or self._seek_target is not None
+                ):
+                    return
+
+                resume_at = self.current_position()
+                self._position_base = resume_at
+                self._position_started_at = None
+                _find_output_device(refresh=True)
+                if attempt >= AUDIO_DEVICE_RETRY_ATTEMPTS:
+                    raise AudioDeviceUnavailable(
+                        f"音频设备连续 {attempt} 次无法恢复"
+                    ) from exc
+                log.warning(
+                    "Audio endpoint invalidated (%s/%s), retrying at %.1fs in %.1fs: %s",
+                    attempt,
+                    AUDIO_DEVICE_RETRY_ATTEMPTS,
+                    resume_at,
+                    AUDIO_DEVICE_RETRY_DELAY,
+                    exc,
+                )
+                await asyncio.sleep(AUDIO_DEVICE_RETRY_DELAY)
+
+    async def _play_windows_once(
+        self, source: str, track: dict, start_at: float = 0.0
+    ) -> None:
         import numpy as np
         import sounddevice as sd
 
         device_id = _find_output_device()
         if device_id is None:
-            raise RuntimeError("找不到虚拟音频输出设备")
+            raise AudioDeviceUnavailable("找不到虚拟音频输出设备")
 
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "warning"]
         cmd += self._ffmpeg_input_args(source, start_at)
@@ -453,6 +527,7 @@ class AudioPlayer:
                     channels=OUT_CHANNELS,
                     dtype="int16",
                     blocksize=CHUNK_FRAMES,
+                    latency="high",
                 ) as stream:
                     while not self._track_abort.is_set():
                         try:
@@ -463,7 +538,13 @@ class AudioPlayer:
                             continue
                         audio = np.frombuffer(data, dtype=np.int16)
                         if audio.size:
-                            stream.write(audio.reshape(-1, OUT_CHANNELS))
+                            underflowed = stream.write(audio.reshape(-1, OUT_CHANNELS))
+                            if underflowed:
+                                self.output_underflows += 1
+                                log.warning(
+                                    "Local audio output underflow #%d",
+                                    self.output_underflows,
+                                )
 
             await asyncio.to_thread(_stream)
             await asyncio.to_thread(proc.wait)

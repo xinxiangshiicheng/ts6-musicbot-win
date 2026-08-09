@@ -28,10 +28,14 @@ def setup():
     player.move_queued = AsyncMock()
     player.enqueue_many = AsyncMock(return_value=1)
     player.volume = 85
+    player.output_underflows = 0
     player.queue = []
     player.current_track = MagicMock(return_value=None)
     ts = MagicMock()
     ts.send_channel_message = AsyncMock()
+    ts.get = AsyncMock()
+    ts.find_channel_id = AsyncMock(return_value="1")
+    ts._channel_id = "1"
     return CommandParser(player, ts), player, ts
 
 
@@ -140,6 +144,29 @@ async def test_seek_parses_minutes_and_seconds(setup):
     parser, player, ts = setup
     await parser.handle("alice", "!seek 1:30")
     player.seek.assert_awaited_once_with(90.0, relative=False)
+
+
+@pytest.mark.asyncio
+async def test_netstats_reports_server_loss_and_music_codec(setup):
+    parser, player, ts = setup
+    ts.get.side_effect = [
+        {
+            "body": [{
+                "virtualserver_total_ping": "88.5",
+                "virtualserver_total_packetloss_total": "1.25",
+                "virtualserver_total_packetloss_speech": "2.5",
+                "connection_bandwidth_sent_last_second_total": "12154",
+            }]
+        },
+        {"body": [{"channel_codec": "5", "channel_codec_quality": "10"}]},
+    ]
+
+    await parser.handle("alice", "!netstats")
+
+    message = ts.send_channel_message.await_args.args[0]
+    assert "88.5ms" in message
+    assert "语音丢包 2.500%" in message
+    assert "Opus Music q10" in message
 
 
 @pytest.mark.asyncio

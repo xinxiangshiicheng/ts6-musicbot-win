@@ -1,7 +1,7 @@
 import pytest
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
-from audio.player import AudioPlayer
+from audio.player import AudioDeviceUnavailable, AudioPlayer
 
 TRACK = {"title": "Test Track", "url": "https://example.com/stream.m4a", "duration": 60}
 
@@ -266,3 +266,23 @@ async def test_music_source_uses_persistent_cache_before_platform_lookup(player,
     assert source == str(cached)
     assert track["local_path"] == str(cached)
     lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_windows_device_invalidation_retries_from_saved_position(player):
+    starts = []
+
+    async def fake_once(source, track, start_at=0):
+        starts.append(start_at)
+        if len(starts) == 1:
+            player._position_base = 17
+            player._position_started_at = None
+            raise AudioDeviceUnavailable("device invalidated")
+
+    player._current_track = TRACK
+    with patch.object(player, "_play_windows_once", side_effect=fake_once), \
+         patch("audio.player._find_output_device", return_value=1), \
+         patch("audio.player.AUDIO_DEVICE_RETRY_DELAY", 0.001):
+        await player._play_windows(TRACK["url"], TRACK)
+
+    assert starts == [0.0, 17]

@@ -23,6 +23,7 @@ Commands:
   !forward [秒] / !back [秒] 快进/后退（默认30秒）
   !lyric                     显示当前歌曲歌词
   !cache [clear 类型]        查看/清理远程歌曲缓存
+  !netstats                  查看服务端丢包和频道音频模式
   !move <channel>            移动机器人到其他频道
   !help                      显示帮助信息
 """
@@ -806,21 +807,33 @@ class CommandParser:
     # ── 网络统计 ──────────────────────────────────────────────────
 
     async def _cmd_netstats(self, sender: str, _: str) -> None:
-        if not self.listener or not self.listener._session or not self.listener._chan:
-            await self.ts.send_channel_message("网络统计不可用。")
-            return
         try:
-            ts_clid = await self.ts.get_own_client_id()
-            resp = await self.listener._session.cmd(
-                self.listener._chan, f"clientinfo clid={ts_clid}"
+            server_result = await self.ts.get("serverinfo")
+            server = server_result.get("body", [{}])[0]
+
+            cid = getattr(self.ts, "_channel_id", None)
+            if cid is None:
+                cid = await self.ts.find_channel_id(os.getenv("TS_CHANNEL", ""))
+            channel = {}
+            if cid is not None:
+                channel_result = await self.ts.get("channelinfo", {"cid": cid})
+                channel = channel_result.get("body", [{}])[0]
+
+            ping = float(server.get("virtualserver_total_ping") or 0)
+            loss = float(server.get("virtualserver_total_packetloss_total") or 0)
+            speech_loss = float(server.get("virtualserver_total_packetloss_speech") or 0)
+            sent = int(server.get("connection_bandwidth_sent_last_second_total") or 0)
+            codec = {4: "Opus Voice", 5: "Opus Music"}.get(
+                int(channel.get("channel_codec") or -1),
+                f"codec {channel.get('channel_codec', '?')}",
             )
-            fields = {}
-            for token in resp.split():
-                if "=" in token:
-                    k, _, v = token.partition("=")
-                    fields[k] = v
-            conn_fields = {k: v for k, v in fields.items() if k.startswith("connection_")}
-            await self.ts.send_channel_message(str(conn_fields))
+            quality = channel.get("channel_codec_quality", "?")
+            await self.ts.send_channel_message(
+                f"服务端视角: ping {ping:.1f}ms | 总丢包 {loss:.3f}% | "
+                f"语音丢包 {speech_loss:.3f}% | 发出 {sent / 1024:.1f} KiB/s | "
+                f"频道 {codec} q{quality} | 本机音频欠载 {self.player.output_underflows} 次。"
+                "若只有某位听众碎音，请让其在 TS 连接信息里查看入站 Speech 丢包。"
+            )
         except Exception as e:
             await self.ts.send_channel_message(f"获取统计失败: {e}")
 
@@ -842,6 +855,7 @@ class CommandParser:
             "!queue - 队列(支持 remove/clear/move)\n"
             "!cache [clear bili|other|all] - 查看/清理缓存\n"
             "!lyric - 歌词\n"
+                "!netstats - 服务端丢包/频道音频模式\n"
                 "!move <频道> | !help"
             )
 
