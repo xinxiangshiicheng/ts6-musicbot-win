@@ -17,9 +17,11 @@ import logging
 import os
 import re
 import subprocess
-import uuid
+from pathlib import Path
 
 import aiohttp
+
+from audio.resolver import CACHE_ROOT
 
 log = logging.getLogger(__name__)
 
@@ -399,10 +401,8 @@ async def download_bilibili(text: str, progress_cb=None) -> tuple[dict, str]:
 
     Returns (track_info, local_path).
     """
-    cache_dir = os.path.join(os.getenv('CACHE_DIR', './cache'), 'bilibili')
+    cache_dir = os.path.join(str(CACHE_ROOT), 'bilibili')
     os.makedirs(cache_dir, exist_ok=True)
-
-    uid = hashlib.md5(text.strip().encode()).hexdigest()[:12] + '-' + uuid.uuid4().hex[:8]
 
     async with _build_session() as session:
         info = await _get_video_info(session, text)
@@ -413,24 +413,35 @@ async def download_bilibili(text: str, progress_cb=None) -> tuple[dict, str]:
 
         cid = info['cid']
         title = info['title']
+        duration = info['duration']
 
         if page_num > 1 and info['pages']:
             for p in info['pages']:
                 if p.get('page') == page_num:
                     cid = p['cid']
                     title = p.get('part', title)
+                    duration = p.get('duration', duration)
                     break
 
-        if progress_cb:
-            await progress_cb(10)
-
-        audio_url = await _get_audio_url(session, info['bvid'], cid)
-
-        if progress_cb:
-            await progress_cb(25)
-
+        # Canonical key makes BV/AV/full URL inputs for the same part converge.
+        uid = hashlib.md5(f"{info['bvid']}:{cid}".encode()).hexdigest()[:12]
+        legacy_uid = hashlib.md5(text.strip().encode()).hexdigest()[:12]
         output_base = os.path.join(cache_dir, uid)
-        local_path = await _download_audio(session, audio_url, output_base)
+        candidates = [Path(output_base + '.mp3')]
+        candidates.extend(Path(cache_dir).glob(legacy_uid + '*.mp3'))
+        cached = next((p for p in candidates if p.is_file() and p.stat().st_size >= 1024), None)
+
+        if cached:
+            local_path = str(cached)
+            audio_url = ''
+            log.info("Bilibili cache hit: %s", local_path)
+        else:
+            if progress_cb:
+                await progress_cb(10)
+            audio_url = await _get_audio_url(session, info['bvid'], cid)
+            if progress_cb:
+                await progress_cb(25)
+            local_path = await _download_audio(session, audio_url, output_base)
 
         if progress_cb:
             await progress_cb(100)
@@ -438,7 +449,7 @@ async def download_bilibili(text: str, progress_cb=None) -> tuple[dict, str]:
     track = {
         'url': audio_url,
         'title': title,
-        'duration': info['duration'],
+        'duration': duration,
         'webpage_url': f"https://www.bilibili.com/video/{info['bvid']}",
         'uploader': info['owner'],
         'source': 'bilibili',

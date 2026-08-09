@@ -22,14 +22,13 @@ for _stream in (sys.stdout, sys.stderr):
 
 # Add bot directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+load_dotenv()
 
 from ts6.webquery import WebQueryClient
 from ts6.chat_listener import ChatListener
 from audio.player import AudioPlayer
 from commands.parser import CommandParser
 import commands.parser as parser_module
-
-load_dotenv()
 
 # Verbose mode: set VERBOSE=1 in .env for debug logs
 _verbose = os.getenv("VERBOSE", "0").strip() in ("1", "true", "yes")
@@ -104,6 +103,7 @@ async def main():
     except asyncio.CancelledError:
         log.info("Shutting down...")
     finally:
+        await player.stop()
         await ts_client.stop()
 
 

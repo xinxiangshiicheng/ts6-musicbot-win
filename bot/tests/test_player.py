@@ -152,3 +152,117 @@ async def test_seek_restarts_current_track_without_consuming_queue(player):
 
     assert target == 30
     assert starts == [0.0, 30]
+
+
+@pytest.mark.asyncio
+async def test_pause_waits_and_resume_restarts_at_saved_position(player):
+    first_started = asyncio.Event()
+    resumed = asyncio.Event()
+    release = asyncio.Event()
+    starts = []
+
+    async def fake_play_track(track, start_at=0):
+        starts.append(start_at)
+        if len(starts) == 1:
+            first_started.set()
+            while not player._track_abort.is_set():
+                await asyncio.sleep(0)
+        else:
+            resumed.set()
+            await release.wait()
+
+    with patch.object(player, "_play_track", side_effect=fake_play_track):
+        await player.enqueue(TRACK)
+        await first_started.wait()
+        player._position_base = 12
+        assert await player.pause() is True
+        await asyncio.sleep(0.02)
+        assert player.playback_state() == "paused"
+        assert starts == [0.0]
+        assert await player.resume() is True
+        await asyncio.wait_for(resumed.wait(), timeout=1)
+        release.set()
+        await player._loop_task
+
+    assert starts == [0.0, 12]
+    assert player.playback_state() == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_seek_while_paused_changes_resume_position(player):
+    first_started = asyncio.Event()
+    resumed = asyncio.Event()
+    release = asyncio.Event()
+    starts = []
+
+    async def fake_play_track(track, start_at=0):
+        starts.append(start_at)
+        if len(starts) == 1:
+            first_started.set()
+            while not player._track_abort.is_set():
+                await asyncio.sleep(0)
+        else:
+            resumed.set()
+            await release.wait()
+
+    with patch.object(player, "_play_track", side_effect=fake_play_track):
+        await player.enqueue(TRACK)
+        await first_started.wait()
+        await player.pause()
+        assert await player.seek(40) == 40
+        await player.resume()
+        await asyncio.wait_for(resumed.wait(), timeout=1)
+        release.set()
+        await player._loop_task
+
+    assert starts == [0.0, 40]
+
+
+def test_persistent_download_is_not_deleted(player, tmp_path):
+    cached = tmp_path / "cached.mp3"
+    cached.write_bytes(b"audio")
+    player._delete_download({"local_path": str(cached)})
+    assert cached.exists()
+    player._delete_download({"local_path": str(cached), "_delete_after_play": True})
+    assert not cached.exists()
+
+
+@pytest.mark.asyncio
+async def test_stop_while_paused_unblocks_worker(player):
+    started = asyncio.Event()
+
+    async def fake_play_track(track, start_at=0):
+        started.set()
+        while not player._track_abort.is_set():
+            await asyncio.sleep(0)
+
+    with patch.object(player, "_play_track", side_effect=fake_play_track):
+        await player.enqueue(TRACK)
+        await started.wait()
+        await player.pause()
+        await asyncio.sleep(0.01)
+        await asyncio.wait_for(player.stop(), timeout=1)
+
+    assert player.playback_state() == "stopped"
+    assert player.queue == []
+
+
+@pytest.mark.asyncio
+async def test_music_source_uses_persistent_cache_before_platform_lookup(player, tmp_path):
+    cached = tmp_path / "song.mp3"
+    cached.write_bytes(b"audio" * 300)
+    track = {
+        "title": "Cached Song",
+        "source": "netease",
+        "source_id": "123",
+        "webpage_url": "https://music.163.com/#/song?id=123",
+        "duration": 60,
+    }
+
+    with patch("audio.resolver.find_cached_track", return_value=str(cached)), \
+         patch("sources.netease.get_url_by_source", AsyncMock()) as lookup:
+        source = await player._resolve_source(track)
+
+    assert source == str(cached)
+    assert track["local_path"] == str(cached)
+    lookup.assert_not_awaited()

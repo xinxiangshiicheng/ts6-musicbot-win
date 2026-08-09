@@ -16,10 +16,13 @@ def setup():
     player = MagicMock()
     player.enqueue = AsyncMock(return_value=1)
     player.skip = AsyncMock()
+    player.pause = AsyncMock(return_value=True)
+    player.resume = AsyncMock(return_value=True)
     player.stop = AsyncMock()
     player.set_volume = AsyncMock()
     player.seek = AsyncMock(return_value=30)
     player.current_position = MagicMock(return_value=0)
+    player.playback_state = MagicMock(return_value="stopped")
     player.remove_queued = AsyncMock()
     player.clear_queue = AsyncMock(return_value=0)
     player.move_queued = AsyncMock()
@@ -76,6 +79,23 @@ async def test_stop_delegates(setup):
     parser, player, ts = setup
     await parser.handle("alice", "!stop")
     player.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_pause_and_resume_delegate(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!pause")
+    player.pause.assert_awaited_once()
+    await parser.handle("alice", "!resume")
+    player.resume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_status_reports_stopped_and_empty(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!status")
+    assert "已停止" in ts.send_channel_message.await_args.args[0]
+    assert "队列为空" in ts.send_channel_message.await_args.args[0]
 
 
 @pytest.mark.asyncio

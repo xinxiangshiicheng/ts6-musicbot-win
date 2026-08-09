@@ -77,6 +77,9 @@ class AudioPlayer:
 
         self._stop_requested = False
         self._skip_requested = False
+        self._paused = False
+        self._resume_event = asyncio.Event()
+        self._resume_event.set()
         self._seek_target: float | None = None
         self._track_abort = threading.Event()
 
@@ -139,6 +142,8 @@ class AudioPlayer:
             return False
         self._seek_target = None
         self._skip_requested = True
+        self._paused = False
+        self._resume_event.set()
         self._interrupt_current()
         log.info("Skip requested: %s", self._current_track.get("title", "?"))
         return True
@@ -146,6 +151,8 @@ class AudioPlayer:
     async def stop(self) -> None:
         self._stop_requested = True
         self._skip_requested = True
+        self._paused = False
+        self._resume_event.set()
         self._seek_target = None
         await self.clear_queue()
         self._interrupt_current()
@@ -178,6 +185,36 @@ class AudioPlayer:
     def current_track(self) -> dict | None:
         return self._current_track
 
+    def playback_state(self) -> str:
+        if self._paused and self._current_track is not None:
+            return "paused"
+        if self._current_track is not None:
+            return "playing" if self._position_started_at is not None else "loading"
+        if self.queue or (self._loop_task and not self._loop_task.done()):
+            return "loading"
+        return "stopped"
+
+    async def pause(self) -> bool:
+        if self._current_track is None or self._paused:
+            return False
+        position = self.current_position()
+        self._position_base = position
+        self._position_started_at = None
+        self._seek_target = position
+        self._paused = True
+        self._resume_event.clear()
+        self._interrupt_current()
+        log.info("Paused at %.1fs: %s", position, self._current_track.get("title", "?"))
+        return True
+
+    async def resume(self) -> bool:
+        if self._current_track is None or not self._paused:
+            return False
+        self._paused = False
+        self._resume_event.set()
+        log.info("Resume requested at %.1fs", self._position_base)
+        return True
+
     def current_position(self) -> float:
         position = self._position_base
         if self._position_started_at is not None:
@@ -196,7 +233,11 @@ class AudioPlayer:
 
         self._seek_target = target
         self._skip_requested = False
-        self._interrupt_current()
+        self._position_base = target
+        if self._paused:
+            self._position_started_at = None
+        else:
+            self._interrupt_current()
         log.info("Seek requested: %.1fs", target)
         return target
 
@@ -245,6 +286,20 @@ class AudioPlayer:
 
                         if self._stop_requested or self._skip_requested:
                             break
+                        if self._paused:
+                            if self._seek_target is not None:
+                                self._position_base = self._seek_target
+                            self._position_started_at = None
+                            await self._resume_event.wait()
+                            if self._stop_requested or self._skip_requested:
+                                break
+                            start_at = (
+                                self._seek_target
+                                if self._seek_target is not None
+                                else self._position_base
+                            )
+                            self._seek_target = None
+                            continue
                         if self._seek_target is not None:
                             start_at = self._seek_target
                             self._seek_target = None
@@ -256,10 +311,14 @@ class AudioPlayer:
                     self._delete_download(track)
                     self._current_track = None
                     self._skip_requested = False
+                    self._paused = False
+                    self._resume_event.set()
                     self._seek_target = None
         finally:
             self._current_track = None
             self._playing = False
+            self._paused = False
+            self._resume_event.set()
             self._position_started_at = None
             if asyncio.current_task() is self._loop_task:
                 self._loop_task = None
@@ -267,7 +326,7 @@ class AudioPlayer:
 
     def _delete_download(self, track: dict) -> None:
         path = track.get("local_path")
-        if path and not track.get("_is_local"):
+        if path and track.get("_delete_after_play"):
             delete_track_file(path)
 
     async def _resolve_source(self, track: dict) -> str:
@@ -279,14 +338,27 @@ class AudioPlayer:
         source_id = track.get("source_id") or track.get("url_id")
         resolved_at = float(track.get("_url_resolved_at") or 0)
         if source_name in {"netease", "tencent"} and source_id:
-            if track.get("url") and time.time() - resolved_at < FRESH_URL_SECONDS:
-                return track["url"]
-            from sources.netease import get_url_by_source
+            from audio.resolver import download_direct_track, find_cached_track
 
-            url = await get_url_by_source(source_name, str(source_id))
+            cached = find_cached_track(track)
+            if cached:
+                track["local_path"] = cached
+                log.info("Persistent cache hit: %s", cached)
+                return cached
+            if track.get("url") and time.time() - resolved_at < FRESH_URL_SECONDS:
+                url = track["url"]
+            else:
+                from sources.netease import get_url_by_source
+                url = await get_url_by_source(source_name, str(source_id))
             track["url"] = url
             track["_url_resolved_at"] = time.time()
-            return url
+            try:
+                local_path = await download_direct_track(track)
+                track["local_path"] = local_path
+                return local_path
+            except Exception as exc:
+                log.warning("Persistent download failed, streaming instead: %s", exc)
+                return url
 
         webpage_url = track.get("webpage_url")
         if webpage_url and not track.get("local_path"):

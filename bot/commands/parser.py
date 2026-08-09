@@ -10,7 +10,9 @@ Commands:
   !local [关键词]            列出/搜索本地音乐
   !vip                       查看VIP登录状态
   !skip                      跳过当前曲目
+  !pause / !resume           暂停/恢复当前曲目
   !stop                      停止播放并清空队列
+  !status                    查询播放、暂停或停止状态
   !queue                     显示播放队列
   !queue remove <序号>       移除队列中的歌曲
   !queue clear               清空队列
@@ -20,6 +22,7 @@ Commands:
   !seek <秒|mm:ss>           跳到指定进度
   !forward [秒] / !back [秒] 快进/后退（默认30秒）
   !lyric                     显示当前歌曲歌词
+  !cache [clear 类型]        查看/清理远程歌曲缓存
   !move <channel>            移动机器人到其他频道
   !help                      显示帮助信息
 """
@@ -81,7 +84,11 @@ class CommandParser:
             "!local": self._cmd_local,
             "!vip": self._cmd_vip,
             "!skip": self._cmd_skip,
+            "!pause": self._cmd_pause,
+            "!resume": self._cmd_resume,
             "!stop": self._cmd_stop,
+            "!status": self._cmd_status,
+            "!state": self._cmd_status,
             "!queue": self._cmd_queue,
             "!np": self._cmd_np,
             "!vol": self._cmd_vol,
@@ -91,6 +98,8 @@ class CommandParser:
             "!back": self._cmd_back,
             "!rewind": self._cmd_back,
             "!lyric": self._cmd_lyric,
+            "!cache": self._cmd_cache,
+            "!clearcache": self._cmd_clearcache,
             "!move": self._cmd_move,
             "!netstats": self._cmd_netstats,
             "!help": self._cmd_help,
@@ -507,13 +516,22 @@ class CommandParser:
     async def _enqueue_music_track(self, track, sender: str) -> None:
         """Validate a NetEase/QQ track, then enqueue it for lazy refresh."""
         await self.ts.send_channel_message(f"正在获取: {track.display()}...")
-        from sources.netease import get_url
-        url = await get_url(track)
-        track_dict = self._music_track_dict(track, url)
+        from audio.resolver import find_cached_track
+
+        track_dict = self._music_track_dict(track)
+        cached = find_cached_track(track_dict)
+        if cached:
+            track_dict['local_path'] = cached
+            source_note = "本地缓存"
+        else:
+            from sources.netease import get_url
+            url = await get_url(track)
+            track_dict = self._music_track_dict(track, url)
+            source_note = sender
         pos = await self.player.enqueue(track_dict)
         mins, secs = divmod(track.duration, 60)
         await self.ts.send_channel_message(
-            f"[{pos}] {track.name} - {track.artist} ({mins}:{secs:02d}) - {sender}"
+            f"[{pos}] {track.name} - {track.artist} ({mins}:{secs:02d}) - {source_note}"
         )
 
     # ── 歌词 ──────────────────────────────────────────────────────
@@ -546,18 +564,52 @@ class CommandParser:
         await self.player.stop()
         await self.ts.send_channel_message(f"{sender} 停止了播放。")
 
+    async def _cmd_pause(self, sender: str, _: str) -> None:
+        if await self.player.pause():
+            await self.ts.send_channel_message(
+                f"{sender} 暂停了播放（{self._fmt_time(self.player.current_position())}）。"
+            )
+        elif self.player.playback_state() == 'paused':
+            await self.ts.send_channel_message("当前已经是暂停状态。")
+        else:
+            await self.ts.send_channel_message("当前没有可暂停的曲目。")
+
+    async def _cmd_resume(self, sender: str, _: str) -> None:
+        if await self.player.resume():
+            await self.ts.send_channel_message(
+                f"{sender} 恢复了播放（从 {self._fmt_time(self.player.current_position())} 继续）。"
+            )
+        elif self.player.playback_state() == 'stopped':
+            await self.ts.send_channel_message("当前已停止且队列为空。")
+        else:
+            await self.ts.send_channel_message("当前没有暂停。")
+
     async def _cmd_np(self, sender: str, _: str) -> None:
+        await self._cmd_status(sender, "")
+
+    async def _cmd_status(self, sender: str, _: str) -> None:
+        state = self.player.playback_state()
         track = self.player.current_track()
         if track:
             duration = int(track.get("duration") or 0)
             position = int(self.player.current_position())
             pm, ps = divmod(position, 60)
             mins, secs = divmod(duration, 60)
+            state_name = {
+                'playing': '播放中', 'paused': '已暂停', 'loading': '加载中'
+            }.get(state, state)
             await self.ts.send_channel_message(
-                f"正在播放: {track['title']} ({pm}:{ps:02d} / {mins}:{secs:02d})"
+                f"状态: {state_name}\n"
+                f"曲目: {track['title']} ({pm}:{ps:02d} / {mins}:{secs:02d})\n"
+                f"待播队列: {len(self.player.queue)} 首"
             )
         else:
-            await self.ts.send_channel_message("当前没有播放。")
+            if self.player.queue:
+                await self.ts.send_channel_message(
+                    f"状态: 加载中；待播队列 {len(self.player.queue)} 首。"
+                )
+            else:
+                await self.ts.send_channel_message("状态: 已停止；队列为空。")
 
     async def _cmd_vol(self, sender: str, args: str) -> None:
         try:
@@ -616,6 +668,48 @@ class CommandParser:
             await self.ts.send_channel_message(f"后退 {self._fmt_time(seconds)}，当前 {self._fmt_time(target)}。")
         except (ValueError, TypeError) as e:
             await self.ts.send_channel_message(str(e) if str(e) else "用法: !back [秒]")
+
+    @staticmethod
+    def _fmt_bytes(size: int) -> str:
+        value = float(size)
+        for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+            if value < 1024 or unit == 'TB':
+                return f"{value:.1f}{unit}"
+            value /= 1024
+        return f"{value:.1f}TB"
+
+    async def _cmd_cache(self, sender: str, args: str) -> None:
+        import asyncio
+        from audio.resolver import cache_stats, clear_cache
+
+        parts = args.strip().lower().split()
+        if parts and parts[0] == 'clear':
+            category = parts[1] if len(parts) > 1 else 'all'
+            current = self.player.current_track() or {}
+            try:
+                result = await asyncio.to_thread(
+                    clear_cache, category, [current.get('local_path')]
+                )
+                suffix = f"，{result['failed']} 个删除失败/被占用" if result['failed'] else ""
+                await self.ts.send_channel_message(
+                    f"已删除缓存 {result['files']} 个，释放 "
+                    f"{self._fmt_bytes(result['bytes'])}{suffix}。"
+                )
+            except ValueError as e:
+                await self.ts.send_channel_message(str(e))
+            return
+
+        stats = await asyncio.to_thread(cache_stats)
+        await self.ts.send_channel_message(
+            "远程歌曲缓存（不含本地 music 目录）:\n"
+            f"B站: {stats['bili']['files']} 个 / {self._fmt_bytes(stats['bili']['bytes'])}\n"
+            f"其他: {stats['other']['files']} 个 / {self._fmt_bytes(stats['other']['bytes'])}\n"
+            f"合计: {stats['total']['files']} 个 / {self._fmt_bytes(stats['total']['bytes'])}\n"
+            "清理: !cache clear bili|other|all"
+        )
+
+    async def _cmd_clearcache(self, sender: str, args: str) -> None:
+        await self._cmd_cache(sender, f"clear {args or 'all'}")
 
     # ── 队列管理 ──────────────────────────────────────────────────
 
@@ -742,9 +836,11 @@ class CommandParser:
             "!playlist <网易云链接/ID> - 解析歌单\n"
             "!local [词] - 本地音乐\n"
             "!vip - VIP状态\n"
-            "!skip | !stop | !np | !vol <0-100>\n"
+            "!pause | !resume | !status/!np | !skip | !stop\n"
+            "!vol <0-100>\n"
             "!seek <秒/mm:ss> | !forward [秒] | !back [秒]\n"
             "!queue - 队列(支持 remove/clear/move)\n"
+            "!cache [clear bili|other|all] - 查看/清理缓存\n"
             "!lyric - 歌词\n"
                 "!move <频道> | !help"
             )
