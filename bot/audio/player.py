@@ -13,6 +13,7 @@ import logging
 import os
 import platform
 import queue as _queue
+import random
 import subprocess
 import threading
 import time
@@ -95,6 +96,7 @@ else:
 class AudioPlayer:
     def __init__(self):
         self.queue: list[dict] = []
+        self.shuffle_enabled = False
         self.volume = max(0, min(100, int(os.getenv("AUDIO_VOLUME", "85"))))
 
         self._loop_task: asyncio.Task | None = None
@@ -127,6 +129,11 @@ class AudioPlayer:
     async def enqueue(self, track: dict) -> int:
         self.queue.append(track)
         position = len(self.queue)
+        if self.shuffle_enabled and len(self.queue) > 1:
+            # Insert a new request at a random pending position without
+            # disturbing the track which is already playing.
+            position = random.randrange(len(self.queue)) + 1
+            self.queue.insert(position - 1, self.queue.pop())
         self._ensure_worker()
         return position
 
@@ -135,8 +142,23 @@ class AudioPlayer:
         if not items:
             return 0
         self.queue.extend(items)
+        if self.shuffle_enabled and len(self.queue) > 1:
+            random.shuffle(self.queue)
         self._ensure_worker()
         return len(items)
+
+    async def shuffle_queue(self) -> int:
+        """Randomize pending tracks without touching the current track."""
+        if len(self.queue) > 1:
+            random.shuffle(self.queue)
+        return len(self.queue)
+
+    async def set_shuffle(self, enabled: bool) -> int:
+        """Enable/disable persistent shuffle mode and return pending count."""
+        self.shuffle_enabled = enabled
+        if enabled:
+            return await self.shuffle_queue()
+        return len(self.queue)
 
     async def remove_queued(self, index: int) -> dict | None:
         if not 0 <= index < len(self.queue):

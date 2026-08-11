@@ -28,6 +28,34 @@ async def test_enqueue_multiple_tracks(player):
 
 
 @pytest.mark.asyncio
+async def test_shuffle_queue_only_reorders_pending_tracks(player):
+    player._current_track = {**TRACK, "title": "Now Playing"}
+    player.queue = [
+        {**TRACK, "title": "Track 1"},
+        {**TRACK, "title": "Track 2"},
+        {**TRACK, "title": "Track 3"},
+    ]
+    with patch("audio.player.random.shuffle", side_effect=lambda items: items.reverse()):
+        count = await player.shuffle_queue()
+
+    assert count == 3
+    assert [track["title"] for track in player.queue] == ["Track 3", "Track 2", "Track 1"]
+    assert player.current_track()["title"] == "Now Playing"
+
+
+@pytest.mark.asyncio
+async def test_shuffle_mode_randomly_inserts_new_track(player):
+    player.shuffle_enabled = True
+    player.queue = [{**TRACK, "title": "Track 1"}]
+    with patch("audio.player.random.randrange", return_value=0), \
+         patch.object(player, "_play_loop", new_callable=AsyncMock):
+        position = await player.enqueue({**TRACK, "title": "New Track"})
+
+    assert position == 1
+    assert [track["title"] for track in player.queue] == ["New Track", "Track 1"]
+
+
+@pytest.mark.asyncio
 async def test_stop_clears_queue(player):
     with patch.object(player, "_play_loop", new_callable=AsyncMock):
         await player.enqueue(TRACK)

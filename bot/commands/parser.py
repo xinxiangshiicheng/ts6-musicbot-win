@@ -17,6 +17,7 @@ Commands:
   !queue remove <序号>       移除队列中的歌曲
   !queue clear               清空队列
   !queue move <序号> <位置>  移动歌曲位置
+  !shuffle [on|off|once]     随机播放后续队列
   !np                        显示当前播放
   !vol <0-100>               调整音量
   !seek <秒|mm:ss>           跳到指定进度
@@ -91,6 +92,9 @@ class CommandParser:
             "!status": self._cmd_status,
             "!state": self._cmd_status,
             "!queue": self._cmd_queue,
+            "!shuffle": self._cmd_shuffle,
+            "!random": self._cmd_shuffle,
+            "!随机": self._cmd_shuffle,
             "!np": self._cmd_np,
             "!vol": self._cmd_vol,
             "!seek": self._cmd_seek,
@@ -728,6 +732,8 @@ class CommandParser:
             await self._queue_clear(sender)
         elif subcmd == "move" and len(parts) >= 3:
             await self._queue_move(parts[1], parts[2])
+        elif subcmd in ("shuffle", "random"):
+            await self._cmd_shuffle(sender, "once")
         else:
             await self._show_queue()
 
@@ -751,9 +757,46 @@ class CommandParser:
         if not q:
             await self.ts.send_channel_message(header + "后续队列为空。")
             return
+        shuffle_state = "开" if self.player.shuffle_enabled else "关"
         await self.ts.send_channel_message(
-            header + "播放队列:\n" + "\n".join(lines) +
-            f"\n\n!queue remove <N> | !queue clear | !queue move <N> <M>"
+            header + f"播放队列（随机模式: {shuffle_state}）:\n" + "\n".join(lines) +
+            "\n\n!queue remove <N> | !queue clear | !queue move <N> <M> | !queue shuffle"
+        )
+
+    async def _cmd_shuffle(self, sender: str, args: str) -> None:
+        option = args.strip().lower()
+        if option in ("", "on", "enable", "开启", "开"):
+            count = await self.player.set_shuffle(True)
+            if count > 1:
+                await self.ts.send_channel_message(
+                    f"{sender} 开启了随机播放，已打乱后续 {count} 首。"
+                )
+            else:
+                await self.ts.send_channel_message(
+                    f"{sender} 开启了随机播放；后续新加入的歌曲将随机排列。"
+                )
+            return
+        if option in ("off", "disable", "关闭", "关"):
+            await self.player.set_shuffle(False)
+            await self.ts.send_channel_message(
+                f"{sender} 关闭了随机播放；当前队列顺序保持不变。"
+            )
+            return
+        if option in ("once", "now", "reshuffle", "洗牌", "重排"):
+            count = await self.player.shuffle_queue()
+            if count > 1:
+                await self.ts.send_channel_message(f"已随机打乱后续 {count} 首。")
+            else:
+                await self.ts.send_channel_message("后续队列不足 2 首，无需打乱。")
+            return
+        if option in ("status", "state", "状态"):
+            state = "开启" if self.player.shuffle_enabled else "关闭"
+            await self.ts.send_channel_message(
+                f"随机播放已{state}，后续队列 {len(self.player.queue)} 首。"
+            )
+            return
+        await self.ts.send_channel_message(
+            "用法: !shuffle [on|off|once|status]"
         )
 
     async def _queue_remove(self, index_str: str) -> None:
@@ -852,7 +895,8 @@ class CommandParser:
             "!pause | !resume | !status/!np | !skip | !stop\n"
             "!vol <0-100>\n"
             "!seek <秒/mm:ss> | !forward [秒] | !back [秒]\n"
-            "!queue - 队列(支持 remove/clear/move)\n"
+            "!queue - 队列(支持 remove/clear/move/shuffle)\n"
+            "!shuffle [on|off|once|status] - 随机播放后续队列\n"
             "!cache [clear bili|other|all] - 查看/清理缓存\n"
             "!lyric - 歌词\n"
                 "!netstats - 服务端丢包/频道音频模式\n"

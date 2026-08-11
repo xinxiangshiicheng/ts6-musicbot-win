@@ -27,6 +27,9 @@ def setup():
     player.clear_queue = AsyncMock(return_value=0)
     player.move_queued = AsyncMock()
     player.enqueue_many = AsyncMock(return_value=1)
+    player.shuffle_queue = AsyncMock(return_value=3)
+    player.set_shuffle = AsyncMock(return_value=3)
+    player.shuffle_enabled = False
     player.volume = 85
     player.output_underflows = 0
     player.queue = []
@@ -130,6 +133,36 @@ async def test_queue_empty(setup):
     await parser.handle("alice", "!queue")
     msg = ts.send_channel_message.call_args[0][0]
     assert "空" in msg
+
+
+@pytest.mark.asyncio
+async def test_shuffle_enables_and_randomizes_pending_queue(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!shuffle")
+    player.set_shuffle.assert_awaited_once_with(True)
+    assert "开启" in ts.send_channel_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_shuffle_once_does_not_toggle_mode(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!shuffle once")
+    player.shuffle_queue.assert_awaited_once()
+    player.set_shuffle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queue_shuffle_alias(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!queue shuffle")
+    player.shuffle_queue.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shuffle_off_disables_mode(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!shuffle off")
+    player.set_shuffle.assert_awaited_once_with(False)
 
 
 @pytest.mark.asyncio
