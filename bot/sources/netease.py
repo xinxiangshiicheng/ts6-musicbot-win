@@ -13,12 +13,15 @@ QQ Music:
 """
 
 import asyncio
+import html
 import hashlib
+import json
 import logging
 import os
 import random
 import re
 from dataclasses import dataclass
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 
@@ -181,30 +184,95 @@ async def search_netease(query: str, page: int = 1, count: int = 10) -> list[Tra
     return tracks
 
 
-# ── Playlist support ───────────────────────────────────────────────
+# ── NetEase URL classification / playlist support ─────────────────
 
-_PLAYLIST_RE = re.compile(
-    r'music\.163\.com/(?:#/?|api/)?playlist[/?].*?id=(\d+)|'
-    r'music\.163\.com/(?:#/?|m/)?playlist/(\d+)|'
-    r'id=(\d+)',
-    re.IGNORECASE,
-)
+_URL_RE = re.compile(r'https?://[^\s<>"\']+', re.IGNORECASE)
+_NETEASE_KINDS = ('song', 'playlist', 'album', 'artist', 'djradio', 'program')
 
-_SHARE_RE = re.compile(r'id=(\d+)', re.IGNORECASE)
+
+def _first_url(text: str) -> str | None:
+    match = _URL_RE.search(text)
+    if not match:
+        return None
+    return html.unescape(match.group(0)).rstrip('。，,；;！!？?）)]}')
+
+
+def classify_netease_input(text: str) -> tuple[str, str | None] | None:
+    """Classify a full NetEase URL without making a network request.
+
+    Returns ``(kind, id)`` where kind is song/playlist/album/etc., or
+    ``('short', None)`` for a 163cn.tv link which must be resolved first.
+    Unrelated text and bare numeric IDs return ``None`` so ``!play 1`` can
+    continue to mean a local/search selection instead of a NetEase song.
+    """
+    url = _first_url(text.strip())
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if host == '163cn.tv' or host.endswith('.163cn.tv'):
+        return ('short', None)
+    if host != 'music.163.com' and not host.endswith('.music.163.com'):
+        return None
+
+    fragment_path, _, fragment_query = parsed.fragment.partition('?')
+    route = f"{parsed.path}/{fragment_path}".lower()
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    fragment_params = parse_qs(fragment_query, keep_blank_values=True)
+    identifier = (query.get('id') or fragment_params.get('id') or [None])[0]
+
+    for kind in _NETEASE_KINDS:
+        if not re.search(rf'/(?:m/)?{kind}(?:/|$)', route):
+            continue
+        path_match = re.search(rf'/(?:m/)?{kind}/(\d+)(?:/|$)', route)
+        if path_match:
+            identifier = path_match.group(1)
+        if identifier and str(identifier).isdigit():
+            return kind, str(identifier)
+        return kind, None
+    return ('unknown', str(identifier) if identifier and str(identifier).isdigit() else None)
+
+
+async def resolve_netease_input(text: str) -> tuple[str, str | None] | None:
+    """Classify a NetEase URL, following 163cn.tv share redirects when needed."""
+    result = classify_netease_input(text)
+    if result != ('short', None):
+        return result
+
+    short_url = _first_url(text)
+    if not short_url:
+        return None
+    try:
+        async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
+            async with session.get(
+                short_url,
+                headers=_NETEASE_HEADERS,
+                allow_redirects=True,
+            ) as resp:
+                final_url = str(resp.url)
+                body = html.unescape(await resp.text(errors='ignore'))
+        resolved = classify_netease_input(final_url)
+        if resolved and resolved[0] not in ('short', 'unknown'):
+            return resolved
+        for candidate in _URL_RE.findall(body):
+            resolved = classify_netease_input(candidate)
+            if resolved and resolved[0] not in ('short', 'unknown'):
+                return resolved
+    except Exception as exc:
+        log.warning("NetEase short share link failed: %s", exc)
+    return ('short', None)
 
 
 def is_netease_playlist(text: str) -> bool:
-    """Check if text is a NetEase playlist URL or share link."""
-    text = text.strip()
-    if '163cn.tv' in text:
-        return True
-    if 'music.163.com' in text and ('playlist' in text or 'my/m' in text):
-        return True
-    if 'music.163.com' in text and 'id=' in text:
-        return True
-    # Share link format: https://music.163.com/playlist?id=xxxxx
-    # Or: https://y.music.163.com/m/playlist?id=xxxxx
-    return False
+    """Return True only for an unambiguous full NetEase playlist URL."""
+    result = classify_netease_input(text)
+    return bool(result and result[0] == 'playlist' and result[1])
+
+
+def is_netease_song(text: str) -> bool:
+    """Return True only for an unambiguous full NetEase song URL."""
+    result = classify_netease_input(text)
+    return bool(result and result[0] == 'song' and result[1])
 
 
 async def extract_playlist_id(text: str) -> str | None:
@@ -212,39 +280,30 @@ async def extract_playlist_id(text: str) -> str | None:
     text = text.strip()
     if text.isdigit():
         return text
-    playlist_id = _extract_playlist_id(text)
-    if playlist_id:
-        return playlist_id
+    result = await resolve_netease_input(text)
+    if result and result[0] == 'playlist':
+        return result[1]
+    return None
 
-    url_match = re.search(r'https?://[^\s]+', text)
-    if not url_match:
-        return None
-    url = url_match.group(0).rstrip('。，,）)]')
-    if '163cn.tv' not in url:
-        return None
-    try:
-        async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
-            async with session.get(url, headers=_NETEASE_HEADERS, allow_redirects=True) as resp:
-                final_url = str(resp.url)
-                body = await resp.text(errors='ignore')
-        return _extract_playlist_id(final_url) or _extract_playlist_id(body)
-    except Exception as exc:
-        log.warning("NetEase short playlist link failed: %s", exc)
-        return None
+
+async def extract_song_id(text: str) -> str | None:
+    """Extract a song ID from a full or short NetEase song link."""
+    result = await resolve_netease_input(text)
+    if result and result[0] == 'song':
+        return result[1]
+    return None
 
 
 def _extract_playlist_id(text: str) -> str | None:
-    """Extract playlist ID from URL."""
-    m = _PLAYLIST_RE.search(text)
-    if m:
-        for g in m.groups():
-            if g:
-                return g
-    # Fallback: find any number after id=
-    m = _SHARE_RE.search(text)
-    if m:
-        return m.group(1)
-    return None
+    """Extract a playlist ID from an unambiguous full URL (no redirects)."""
+    result = classify_netease_input(text)
+    return result[1] if result and result[0] == 'playlist' else None
+
+
+def _extract_song_id(text: str) -> str | None:
+    """Extract a song ID from an unambiguous full URL (no redirects)."""
+    result = classify_netease_input(text)
+    return result[1] if result and result[0] == 'song' else None
 
 
 async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, list[TrackInfo]]:
@@ -291,6 +350,71 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
         ))
 
     return name, tracks
+
+
+def _track_info_from_netease_song(song: dict) -> TrackInfo:
+    """Normalize modern (ar/al/dt) and legacy (artists/album/duration) data."""
+    track_id = str(song.get('id') or '')
+    if not track_id:
+        raise ValueError('网易云单曲详情缺少歌曲 ID')
+    raw_artists = song.get('ar') or song.get('artists') or []
+    artists = '/'.join(a.get('name', '') for a in raw_artists if a.get('name'))
+    raw_album = song.get('al') or song.get('album') or {}
+    duration_ms = int(song.get('dt') or song.get('duration') or 0)
+    return TrackInfo(
+        id=track_id,
+        name=song.get('name') or 'Unknown',
+        artist=artists or 'Unknown',
+        source='netease',
+        url_id=track_id,
+        album=raw_album.get('name', ''),
+        duration=duration_ms // 1000,
+        requires_vip=song.get('fee') in (1, 4),
+        playable=not bool(song.get('noCopyrightRcmd')),
+    )
+
+
+async def get_netease_track(track_id: str) -> TrackInfo:
+    """Fetch one NetEase song's metadata with pyncm and legacy HTTP fallback."""
+    track_id = str(track_id).strip()
+    if not track_id.isdigit():
+        raise ValueError(f'无效的网易云单曲 ID: {track_id}')
+
+    def _get_with_pyncm():
+        _init_netease_session()
+        from pyncm.apis.track import GetTrackDetail
+        return GetTrackDetail([track_id])
+
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_get_with_pyncm), timeout=20
+        )
+        songs = result.get('songs') or [] if isinstance(result, dict) else []
+        if songs:
+            return _track_info_from_netease_song(songs[0])
+    except Exception as exc:
+        log.warning('NetEase pyncm detail failed, using legacy API: %s', exc)
+
+    headers = dict(_NETEASE_HEADERS)
+    music_u = _get_music_u()
+    if music_u:
+        headers['Cookie'] = f'MUSIC_U={music_u}'
+    try:
+        async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
+            async with session.get(
+                'https://music.163.com/api/song/detail/',
+                params={'ids': json.dumps([int(track_id)])},
+                headers=headers,
+            ) as resp:
+                resp.raise_for_status()
+                result = await resp.json(content_type=None)
+        songs = result.get('songs') or []
+        if songs:
+            return _track_info_from_netease_song(songs[0])
+    except Exception as exc:
+        log.warning('NetEase legacy detail failed: %s', exc)
+
+    raise ValueError(f'无法获取网易云单曲详情 (id={track_id})')
 
 
 async def get_url_netease(track_id: str) -> str:
@@ -366,6 +490,70 @@ _QQ_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
     'Referer': 'https://y.qq.com/',
 }
+
+
+def classify_tencent_input(text: str) -> tuple[str, str | None] | None:
+    """Classify supported QQ Music URLs without accepting lookalike hosts."""
+    url = _first_url(text.strip())
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if host != 'y.qq.com' and not host.endswith('.y.qq.com'):
+        return None
+
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    mid = (params.get('songmid') or params.get('mid') or [None])[0]
+    path_match = re.search(
+        r'/songDetail/([A-Za-z0-9]+)(?:/|$)', parsed.path, re.IGNORECASE
+    )
+    if path_match:
+        mid = path_match.group(1)
+    if mid and re.fullmatch(r'[A-Za-z0-9]+', str(mid)):
+        return ('song', str(mid))
+    if 'songdetail' in parsed.path.lower() or 'playsong' in parsed.path.lower():
+        return ('song', None)
+    return ('unknown', None)
+
+
+async def get_tencent_track(track_mid: str) -> TrackInfo:
+    """Fetch QQ Music metadata for a songmid used by songDetail URLs."""
+    track_mid = str(track_mid).strip()
+    if not re.fullmatch(r'[A-Za-z0-9]+', track_mid):
+        raise ValueError(f'无效的 QQ 音乐 songmid: {track_mid}')
+    headers = dict(_QQ_HEADERS)
+    qq_cookie, _ = _qq_auth()
+    if qq_cookie:
+        headers['Cookie'] = qq_cookie
+    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
+        async with session.get(
+            'https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg',
+            params={'songmid': track_mid, 'format': 'json'},
+            headers=headers,
+        ) as resp:
+            resp.raise_for_status()
+            result = await resp.json(content_type=None)
+    songs = result.get('data') or []
+    if result.get('code') != 0 or not songs:
+        raise ValueError(f'无法获取 QQ 音乐单曲详情 (mid={track_mid})')
+    song = songs[0]
+    artists = '/'.join(
+        artist.get('name', '') for artist in (song.get('singer') or [])
+        if artist.get('name')
+    )
+    album = song.get('album') or {}
+    pay = song.get('pay') or {}
+    return TrackInfo(
+        id=str(song.get('id') or track_mid),
+        name=song.get('name') or song.get('title') or 'Unknown',
+        artist=artists or 'Unknown',
+        source='tencent',
+        url_id=str(song.get('mid') or track_mid),
+        album=album.get('name', ''),
+        duration=int(song.get('interval') or 0),
+        requires_vip=bool(pay.get('pay_play') or pay.get('payplay')),
+        playable=bool(song.get('file') or song.get('stream', 1)),
+    )
 
 
 def _qq_auth() -> tuple[str, str]:

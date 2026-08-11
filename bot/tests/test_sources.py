@@ -1,19 +1,85 @@
-from sources.netease import TrackInfo, _extract_playlist_id, is_netease_playlist
+from unittest.mock import patch
+
+import pytest
+
+from sources.netease import (
+    TrackInfo,
+    _extract_playlist_id,
+    _extract_song_id,
+    classify_netease_input,
+    classify_tencent_input,
+    get_netease_track,
+    is_netease_playlist,
+    is_netease_song,
+)
 
 
-def test_netease_playlist_url_variants():
-    urls = [
-        "https://music.163.com/playlist?id=3778678",
-        "https://music.163.com/#/playlist?id=3778678",
-        "https://y.music.163.com/m/playlist?id=3778678",
-    ]
-    for url in urls:
-        assert is_netease_playlist(url)
-        assert _extract_playlist_id(url) == "3778678"
+@pytest.mark.parametrize("url", [
+    "https://music.163.com/playlist?id=3778678",
+    "https://music.163.com/#/playlist?id=3778678",
+    "https://y.music.163.com/m/playlist?id=3778678",
+    "https://music.163.com/playlist/3778678",
+    "分享 https://music.163.com/my/m/music/playlist?id=3778678&uct2=abc/=",
+])
+def test_netease_playlist_url_variants(url):
+    assert classify_netease_input(url) == ("playlist", "3778678")
+    assert is_netease_playlist(url)
+    assert not is_netease_song(url)
+    assert _extract_playlist_id(url) == "3778678"
+    assert _extract_song_id(url) is None
 
 
-def test_netease_short_share_link_is_recognized():
-    assert is_netease_playlist("分享歌单 https://163cn.tv/abc123")
+@pytest.mark.parametrize("url", [
+    "https://music.163.com/song?id=1824454151&uct2=example/abc=",
+    "https://music.163.com/#/song?id=1824454151",
+    "https://y.music.163.com/m/song?id=1824454151",
+    "https://music.163.com/song/1824454151",
+])
+def test_netease_song_url_variants_are_never_playlists(url):
+    assert classify_netease_input(url) == ("song", "1824454151")
+    assert is_netease_song(url)
+    assert not is_netease_playlist(url)
+    assert _extract_song_id(url) == "1824454151"
+    assert _extract_playlist_id(url) is None
+
+
+def test_netease_classifier_rejects_ambiguous_and_lookalike_inputs():
+    assert classify_netease_input("1824454151") is None
+    assert classify_netease_input("https://evil.example/song?id=1824454151") is None
+    assert classify_netease_input("https://music.163.com/artist?id=123") == ("artist", "123")
+    assert classify_netease_input("分享链接 https://163cn.tv/abc123") == ("short", None)
+    assert not is_netease_playlist("分享链接 https://163cn.tv/abc123")
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://y.qq.com/n/ryqq/songDetail/000PkQHA3lkTlH", ("song", "000PkQHA3lkTlH")),
+    ("https://i.y.qq.com/v8/playsong.html?songmid=000PkQHA3lkTlH", ("song", "000PkQHA3lkTlH")),
+    ("https://evil.example/n/ryqq/songDetail/000PkQHA3lkTlH", None),
+])
+def test_tencent_song_url_variants(url, expected):
+    assert classify_tencent_input(url) == expected
+
+
+@pytest.mark.asyncio
+async def test_get_netease_track_normalizes_direct_song_detail():
+    response = {
+        "code": 200,
+        "songs": [{
+            "id": 1824454151,
+            "name": "吉祥话",
+            "ar": [{"name": "Hanser"}, {"name": "泠鸢yousa"}],
+            "al": {"name": "吉祥话"},
+            "dt": 268800,
+            "fee": 1,
+        }],
+    }
+    with patch("pyncm.apis.track.GetTrackDetail", return_value=response):
+        track = await get_netease_track("1824454151")
+    assert track.id == "1824454151"
+    assert track.name == "吉祥话"
+    assert track.artist == "Hanser/泠鸢yousa"
+    assert track.duration == 268
+    assert track.requires_vip is True
 
 
 def test_track_display_marks_vip():

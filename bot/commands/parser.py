@@ -122,17 +122,49 @@ class CommandParser:
             return
 
         from sources.bilibili import is_bilibili_input, download_bilibili
-        from sources.netease import is_netease_playlist
+        from sources.netease import (
+            classify_tencent_input,
+            get_netease_track,
+            get_tencent_track,
+            resolve_netease_input,
+        )
 
         await self.ts.send_channel_message(f"正在解析: {args}...")
 
         try:
-            # 1. NetEase playlist
-            if is_netease_playlist(args):
-                await self._handle_netease_playlist(sender, args)
-                return
+            # 1. NetEase links. Song and playlist routes are intentionally
+            # mutually exclusive; a generic ``id=`` must never imply playlist.
+            netease_ref = await resolve_netease_input(args)
+            if netease_ref:
+                kind, source_id = netease_ref
+                if kind == 'playlist' and source_id:
+                    await self._handle_netease_playlist(sender, source_id)
+                    return
+                if kind == 'song' and source_id:
+                    track = await get_netease_track(source_id)
+                    if not track.playable:
+                        raise ValueError(f"网易云歌曲无版权或暂不可播放: {track.display()}")
+                    await self._enqueue_music_track(track, sender)
+                    return
+                if kind == 'short':
+                    raise ValueError("无法解析网易云短链，请发送展开后的 song/playlist 链接")
+                if kind in ('album', 'artist', 'djradio', 'program'):
+                    raise ValueError(f"暂不支持网易云 {kind} 链接，请发送单曲或歌单链接")
+                raise ValueError("无法识别网易云链接类型，请发送 song/playlist 链接")
 
-            # 2. Bilibili
+            # 2. QQ Music songDetail / playsong links.
+            tencent_ref = classify_tencent_input(args)
+            if tencent_ref:
+                kind, source_id = tencent_ref
+                if kind == 'song' and source_id:
+                    track = await get_tencent_track(source_id)
+                    if not track.playable:
+                        raise ValueError(f"QQ 音乐歌曲无版权或暂不可播放: {track.display()}")
+                    await self._enqueue_music_track(track, sender)
+                    return
+                raise ValueError("无法识别 QQ 音乐单曲链接，请发送 songDetail/<songmid> 链接")
+
+            # 3. Bilibili
             if is_bilibili_input(args):
                 track, local_path = await download_bilibili(args, self._make_progress_cb())
                 track['local_path'] = local_path
@@ -143,7 +175,7 @@ class CommandParser:
                 )
                 return
 
-            # 3. Local file
+            # 4. Local file
             local_track = self._try_find_local(args, sender)
             if local_track:
                 track_dict = local_track.to_track_dict()
@@ -154,7 +186,7 @@ class CommandParser:
                 )
                 return
 
-            # 4. yt-dlp (YouTube, etc.) or keyword search
+            # 5. yt-dlp (YouTube, etc.) or keyword search
             track = await resolve(args)
             mins, secs = divmod(track["duration"], 60)
             await self.ts.send_channel_message(

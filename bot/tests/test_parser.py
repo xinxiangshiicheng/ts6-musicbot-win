@@ -75,6 +75,82 @@ async def test_play_without_args_sends_error(setup):
 
 
 @pytest.mark.asyncio
+async def test_play_netease_song_url_uses_direct_track_route(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    track = TrackInfo(
+        id="1824454151", name="吉祥话", artist="Hanser", source="netease",
+        url_id="1824454151", duration=268, requires_vip=True,
+    )
+    song_url = (
+        "https://music.163.com/song?id=1824454151&"
+        "uct2=example/abc="
+    )
+    with patch("sources.netease.get_netease_track", AsyncMock(return_value=track)), \
+         patch.object(parser, "_enqueue_music_track", AsyncMock()) as enqueue, \
+         patch.object(parser, "_handle_netease_playlist", AsyncMock()) as playlist, \
+         patch("commands.parser.resolve", AsyncMock()) as generic_resolve:
+        await parser.handle("alice", f"!play {song_url}")
+
+    enqueue.assert_awaited_once_with(track, "alice")
+    playlist.assert_not_awaited()
+    generic_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_play_netease_playlist_url_uses_playlist_route(setup):
+    parser, player, ts = setup
+    playlist_url = (
+        "https://music.163.com/playlist?id=3778678&"
+        "uct2=example/abc="
+    )
+    with patch.object(parser, "_handle_netease_playlist", AsyncMock()) as handler, \
+         patch("commands.parser.resolve", AsyncMock()) as generic_resolve:
+        await parser.handle("alice", f"!play {playlist_url}")
+
+    handler.assert_awaited_once_with("alice", "3778678")
+    generic_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_play_qq_song_url_uses_direct_track_route(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    track = TrackInfo(
+        id="300569115", name="吉祥话", artist="hanser", source="tencent",
+        url_id="000PkQHA3lkTlH", duration=268,
+    )
+    url = "https://y.qq.com/n/ryqq/songDetail/000PkQHA3lkTlH"
+    with patch("sources.netease.get_tencent_track", AsyncMock(return_value=track)), \
+         patch.object(parser, "_enqueue_music_track", AsyncMock()) as enqueue, \
+         patch("commands.parser.resolve", AsyncMock()) as generic_resolve:
+        await parser.handle("alice", f"!play {url}")
+
+    enqueue.assert_awaited_once_with(track, "alice")
+    generic_resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_play_unsupported_netease_url_reports_type(setup):
+    parser, player, ts = setup
+    await parser.handle("alice", "!play https://music.163.com/album?id=123")
+    assert "暂不支持网易云 album" in ts.send_channel_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_playlist_command_rejects_song_url_without_network_call(setup):
+    parser, player, ts = setup
+    with patch("sources.netease.get_playlist_tracks", AsyncMock()) as get_playlist:
+        await parser.handle(
+            "alice", "!playlist https://music.163.com/song?id=1824454151"
+        )
+    get_playlist.assert_not_awaited()
+    assert "无法解析歌单ID" in ts.send_channel_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
 async def test_skip_delegates(setup):
     parser, player, ts = setup
     await parser.handle("alice", "!skip")
