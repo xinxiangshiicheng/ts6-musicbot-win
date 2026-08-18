@@ -1,6 +1,8 @@
 import aiohttp
 import os
 
+from ts6.markdown import build_message_cards
+
 
 class WebQueryClient:
     def __init__(self):
@@ -58,10 +60,11 @@ class WebQueryClient:
                 return await resp.json()
 
     async def send_channel_message(self, message: str) -> None:
-        data: dict = {"targetmode": 2, "msg": message}
-        if self._channel_id is not None:
-            data["target"] = self._channel_id
-        await self.post("sendtextmessage", data)
+        for card in build_message_cards(message):
+            data: dict = {"targetmode": 2, "msg": card}
+            if self._channel_id is not None:
+                data["target"] = self._channel_id
+            await self.post("sendtextmessage", data)
 
     async def get_clients(self) -> dict:
         return await self.get("clientlist")

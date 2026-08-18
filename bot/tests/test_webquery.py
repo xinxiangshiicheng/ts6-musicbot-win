@@ -1,5 +1,6 @@
 import pytest
 
+from ts6.markdown import build_message_cards, render_markdown_cards
 from ts6.webquery import WebQueryClient
 
 
@@ -64,7 +65,45 @@ async def test_send_channel_message(client):
     session = FakeSession(posts=[{"status": {"code": 0}}])
     client.session = session
     await client.send_channel_message("hello")
-    assert session.post_calls[0][1] == {"targetmode": 2, "msg": "hello"}
+    payload = session.post_calls[0][1]
+    assert payload["targetmode"] == 2
+    assert payload["msg"].startswith("> ### :notes: MusicBot")
+    assert "> hello" in payload["msg"]
+
+
+def test_usage_message_becomes_markdown_card():
+    cards = build_message_cards("用法: !seek <秒|mm:ss>")
+    assert len(cards) == 1
+    assert "### :bulb: 使用方法" in cards[0]
+    assert "`!seek <秒|mm:ss>`" in cards[0]
+
+
+def test_long_markdown_message_is_complete_and_byte_safe():
+    body = "\n".join(f"{index}. 第{index}个结果" for index in range(1, 101))
+    cards = render_markdown_cards(body, title="📚 搜索结果", max_bytes=900)
+    assert len(cards) > 1
+    assert all(len(card.encode("utf-8")) <= 900 for card in cards)
+    combined = "\n".join(cards)
+    assert "1. 第1个结果" in combined
+    assert "100. 第100个结果" in combined
+
+
+def test_preformatted_lyric_card_is_not_wrapped_twice():
+    card = "> ### :notes: 歌词\n> ---\n> 第一行"
+    assert build_message_cards(card) == [card]
+
+
+@pytest.mark.parametrize(
+    ("message", "title"),
+    [
+        ("[网易云]\n1. 测试歌曲", ":mag: 音乐列表"),
+        ("正在播放: 测试歌曲\n\n后续队列为空。", ":notes: 播放队列"),
+        ("[1] 测试歌曲 (3:00)", ":inbox_tray: 已加入队列"),
+        ("VIP 状态:\n网易云: VIP", ":crown: VIP 状态"),
+    ],
+)
+def test_contextual_card_titles(message, title):
+    assert f"> ### {title}" in build_message_cards(message)[0]
 
 
 @pytest.mark.asyncio

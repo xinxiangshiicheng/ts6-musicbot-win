@@ -201,6 +201,28 @@ async def test_help_sends_message(setup):
     parser, player, ts = setup
     await parser.handle("alice", "!help")
     ts.send_channel_message.assert_awaited_once()
+    message = ts.send_channel_message.await_args.args[0]
+    assert message.startswith("> ### :information_source: MusicBot 帮助")
+    assert "| 分类 | 常用指令 |" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("category", "heading"),
+    [
+        ("播放", ":headphones: 播放与搜索"),
+        ("控制", ":arrow_forward: 播放控制"),
+        ("队列", ":repeat: 队列管理"),
+        ("工具", ":wrench: 状态与工具"),
+    ],
+)
+async def test_help_category_sends_compact_table(setup, category, heading):
+    parser, player, ts = setup
+    await parser.handle("alice", f"!help {category}")
+    ts.send_channel_message.assert_awaited_once()
+    message = ts.send_channel_message.await_args.args[0]
+    assert message.startswith(f"> ### {heading}")
+    assert "| 指令 | 功能 |" in message
 
 
 @pytest.mark.asyncio
@@ -296,3 +318,77 @@ async def test_pick_uses_latest_selection_instead_of_stale_local_cache(setup):
     queued = player.enqueue.await_args.args[0]
     assert queued["title"] == "Fresh Result"
     assert queued["source_id"] == "123"
+
+
+@pytest.mark.asyncio
+async def test_lyric_sends_every_line_in_utf8_safe_pages(setup):
+    parser, player, ts = setup
+    track = {
+        "title": "Long Song",
+        "source": "netease",
+        "track_id": "123456",
+    }
+    player.current_track.return_value = track
+    lyric = "\n".join(
+        f"[{index // 60:02d}:{index % 60:02d}.00]第{index:02d}行歌词内容"
+        for index in range(1, 81)
+    )
+
+    with patch(
+        "sources.netease.get_lyric_netease", AsyncMock(return_value=lyric)
+    ):
+        await parser.handle("alice", "!lyric")
+
+    messages = [call.args[0] for call in ts.send_channel_message.await_args_list]
+    assert len(messages) > 1
+    assert all(len(message.encode("utf-8")) <= 900 for message in messages)
+    combined = "\n".join(messages)
+    assert all(message.startswith("> ### :notes: 歌词") for message in messages)
+    assert "**Long Song**" in combined
+    assert "第01行歌词内容" in combined
+    assert "第80行歌词内容" in combined
+    assert "[00:01.00]" not in combined
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["bilibili", "local", "youtube", "tencent"])
+async def test_lyric_rejects_non_netease_track_even_with_stale_track_id(setup, source):
+    parser, player, ts = setup
+    player.current_track.return_value = {
+        "title": "No Lyrics",
+        "source": source,
+        "track_id": "stale-netsase-id",
+    }
+
+    with patch("sources.netease.get_lyric_netease", AsyncMock()) as get_lyric:
+        await parser.handle("alice", "!lyric")
+
+    get_lyric.assert_not_awaited()
+    ts.send_channel_message.assert_awaited_once_with(
+        "当前曲目没有可用的网易云歌词。"
+    )
+
+
+@pytest.mark.asyncio
+async def test_lyric_discards_result_if_track_changes_during_fetch(setup):
+    parser, player, ts = setup
+    netease_track = {
+        "title": "Old Song",
+        "source": "netease",
+        "track_id": "123456",
+    }
+    bilibili_track = {
+        "title": "New Video",
+        "source": "bilibili",
+    }
+    player.current_track.side_effect = [netease_track, bilibili_track]
+
+    with patch(
+        "sources.netease.get_lyric_netease",
+        AsyncMock(return_value="[00:01.00]不应发送的旧歌词"),
+    ):
+        await parser.handle("alice", "!lyric")
+
+    messages = [call.args[0] for call in ts.send_channel_message.await_args_list]
+    assert messages == ["曲目已切换，已取消发送上一首歌词。"]
+    assert all("不应发送的旧歌词" not in message for message in messages)

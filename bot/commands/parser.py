@@ -31,8 +31,10 @@ Commands:
 
 import logging
 import os
+import re
 from audio.player import AudioPlayer
 from audio.resolver import resolve, download_track
+from ts6.markdown import escape_markdown, render_markdown_cards
 from ts6.webquery import WebQueryClient
 
 log = logging.getLogger(__name__)
@@ -44,6 +46,75 @@ _local_search_results: dict = {}
 _playlist_cache: dict = {}  # {sender: (name, tracks)}
 _selection_context: dict = {}  # {sender: ('search'|'playlist'|'local', tracks)}
 _local_tracks: list | None = None
+
+_LRC_METADATA_RE = re.compile(
+    r"^\[(?:ar|ti|al|by|offset|re|ve|length):.*\]$", re.IGNORECASE
+)
+_LRC_TIMESTAMP_RE = re.compile(
+    r"^(?:\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\])+\s*"
+)
+
+
+def _clean_lyric_text(lyric: str) -> str:
+    """Remove LRC control tags while preserving every actual lyric line."""
+    lines: list[str] = []
+    for raw_line in lyric.splitlines():
+        line = raw_line.strip()
+        if not line or _LRC_METADATA_RE.fullmatch(line):
+            continue
+        line = _LRC_TIMESTAMP_RE.sub("", line).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _split_utf8_piece(text: str, max_bytes: int) -> list[str]:
+    """Split one overlong line without cutting a multi-byte character."""
+    pieces: list[str] = []
+    current: list[str] = []
+    current_bytes = 0
+    for char in text:
+        char_bytes = len(char.encode("utf-8"))
+        if current and current_bytes + char_bytes > max_bytes:
+            pieces.append("".join(current))
+            current = []
+            current_bytes = 0
+        current.append(char)
+        current_bytes += char_bytes
+    if current:
+        pieces.append("".join(current))
+    return pieces or [""]
+
+
+def _chunk_text_utf8(text: str, max_bytes: int) -> list[str]:
+    """Page text on line boundaries and keep every page within max_bytes."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_bytes = 0
+
+    for line in text.splitlines():
+        pieces = (
+            [line]
+            if len(line.encode("utf-8")) <= max_bytes
+            else _split_utf8_piece(line, max_bytes)
+        )
+        for piece in pieces:
+            separator_bytes = 1 if current_lines else 0
+            piece_bytes = len(piece.encode("utf-8"))
+            if current_lines and current_bytes + separator_bytes + piece_bytes > max_bytes:
+                chunks.append("\n".join(current_lines))
+                current_lines = []
+                current_bytes = 0
+                separator_bytes = 0
+            current_lines.append(piece)
+            current_bytes += separator_bytes + piece_bytes
+
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+    return chunks
 
 
 class CommandParser:
@@ -583,8 +654,36 @@ class CommandParser:
             lyric = await get_lyric_netease(track['track_id'])
             if not lyric:
                 raise ValueError("空歌词")
-            lines = lyric.strip().split('\n')[:30]
-            await self.ts.send_channel_message("歌词:\n" + "\n".join(lines))
+
+            # Lyrics are fetched asynchronously.  The player may have moved to
+            # another source while the request was in flight; never publish the
+            # previous NetEase song's lyrics over a Bilibili/local track.
+            if self.player.current_track() is not track:
+                await self.ts.send_channel_message("曲目已切换，已取消发送上一首歌词。")
+                return
+
+            lyric_text = _clean_lyric_text(lyric)
+            if not lyric_text:
+                raise ValueError("空歌词")
+
+            # Render a complete, byte-safe lyric card. The paginator accounts
+            # for Markdown prefixes and metadata, not just raw lyric bytes.
+            message_limit = max(
+                256, min(900, int(os.getenv("TS_LYRIC_MESSAGE_BYTES", "900")))
+            )
+            title = escape_markdown(track.get("title") or "未知曲目")
+            artist = escape_markdown(track.get("uploader") or "未知歌手")
+            cards = render_markdown_cards(
+                lyric_text,
+                title=":notes: 歌词",
+                meta_lines=[f"**{title}**", f"*{artist}*"],
+                max_bytes=message_limit,
+            )
+            for card in cards:
+                if self.player.current_track() is not track:
+                    await self.ts.send_channel_message("曲目已切换，已停止发送上一首歌词。")
+                    return
+                await self.ts.send_channel_message(card)
         except Exception as e:
             await self.ts.send_channel_message(f"歌词获取失败: {e}")
 
@@ -914,26 +1013,84 @@ class CommandParser:
 
     # ── 帮助 ──────────────────────────────────────────────────────
 
-    async def _cmd_help(self, sender: str, _: str) -> None:
-        await self.ts.send_channel_message(
-            "命令列表:\n"
-            "!play <词/URL/BV/歌单链接> - 智能播放\n"
-            "!bili <BV> [all|p2] - B站视频(多P)\n"
-            "!search <词> [netease/tencent]\n"
-            "!pick <N> / !pick all - 选择/全部加入\n"
-            "!playlist <网易云链接/ID> - 解析歌单\n"
-            "!local [词] - 本地音乐\n"
-            "!vip - VIP状态\n"
-            "!pause | !resume | !status/!np | !skip | !stop\n"
-            "!vol <0-100>\n"
-            "!seek <秒/mm:ss> | !forward [秒] | !back [秒]\n"
-            "!queue - 队列(支持 remove/clear/move/shuffle)\n"
-            "!shuffle [on|off|once|status] - 随机播放后续队列\n"
-            "!cache [clear bili|other|all] - 查看/清理缓存\n"
-            "!lyric - 歌词\n"
-                "!netstats - 服务端丢包/频道音频模式\n"
-                "!move <频道> | !help"
+    async def _cmd_help(self, sender: str, args: str) -> None:
+        category = args.strip().lower()
+        aliases = {
+            "播放": "play", "搜索": "play", "play": "play", "search": "play",
+            "控制": "control", "播放控制": "control", "control": "control",
+            "队列": "queue", "queue": "queue",
+            "工具": "tools", "状态": "tools", "tools": "tools", "system": "tools",
+        }
+
+        if not category:
+            body = (
+                "| 分类 | 常用指令 |\n"
+                "| --- | --- |\n"
+                "| 播放搜索 | `!play` `!search` `!pick` |\n"
+                "| 播放控制 | `!pause` `!skip` `!seek` |\n"
+                "| 队列管理 | `!queue` `!shuffle` |\n"
+                "| 状态工具 | `!lyric` `!cache` `!vip` |\n"
+                "\n---\n"
+                "查看详情：`!help 播放` · `!help 控制` · `!help 队列` · `!help 工具`\n"
+                "*命令前缀支持 `!`、`！` 和 `/`。*"
             )
+            cards = render_markdown_cards(body, title=":information_source: MusicBot 帮助")
+        elif aliases.get(category) == "play":
+            body = (
+                "| 指令 | 功能 |\n"
+                "| --- | --- |\n"
+                "| `!play <词/URL/BV/歌单>` | 智能识别播放 |\n"
+                "| `!bili <BV> [all/p2]` | B站视频与多P |\n"
+                "| `!search <词> [netease/tencent]` | 搜索音乐 |\n"
+                "| `!pick <序号/all>` | 选择结果或整单加入 |\n"
+                "| `!playlist <链接/ID>` | 网易云歌单 |\n"
+                "| `!local [关键词]` | 本地音乐 |"
+            )
+            cards = render_markdown_cards(body, title=":headphones: 播放与搜索")
+        elif aliases.get(category) == "control":
+            body = (
+                "| 指令 | 功能 |\n"
+                "| --- | --- |\n"
+                "| `!pause` / `!resume` | 暂停 / 继续 |\n"
+                "| `!skip` / `!stop` | 跳过 / 停止 |\n"
+                "| `!status` / `!np` | 当前播放状态 |\n"
+                "| `!seek <秒/mm:ss>` | 跳转进度 |\n"
+                "| `!forward [秒]` / `!back [秒]` | 快进 / 后退 |\n"
+                "| `!vol <0-100>` | 调整音量 |"
+            )
+            cards = render_markdown_cards(body, title=":arrow_forward: 播放控制")
+        elif aliases.get(category) == "queue":
+            body = (
+                "| 指令 | 功能 |\n"
+                "| --- | --- |\n"
+                "| `!queue` | 查看当前与待播队列 |\n"
+                "| `!queue remove <N>` | 移除第 N 首 |\n"
+                "| `!queue move <N> <M>` | 调整歌曲位置 |\n"
+                "| `!queue clear` | 清空待播队列 |\n"
+                "| `!queue shuffle` | 立即打乱队列 |\n"
+                "| `!shuffle [on/off/once/status]` | 随机模式 |"
+            )
+            cards = render_markdown_cards(body, title=":repeat: 队列管理")
+        elif aliases.get(category) == "tools":
+            body = (
+                "| 指令 | 功能 |\n"
+                "| --- | --- |\n"
+                "| `!lyric` | 完整分页歌词 |\n"
+                "| `!cache` | 缓存统计 |\n"
+                "| `!cache clear bili/other/all` | 清理缓存 |\n"
+                "| `!vip` | 音源会员状态 |\n"
+                "| `!netstats` | 丢包与频道音频模式 |\n"
+                "| `!move <频道>` | 移动机器人 |"
+            )
+            cards = render_markdown_cards(body, title=":wrench: 状态与工具")
+        else:
+            cards = render_markdown_cards(
+                "可用分类：`播放`、`控制`、`队列`、`工具`",
+                title=":warning: 未知帮助分类",
+            )
+
+        for card in cards:
+            await self.ts.send_channel_message(card)
 
     # ── Helper ────────────────────────────────────────────────────
 
