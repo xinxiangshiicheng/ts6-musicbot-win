@@ -114,6 +114,9 @@ class ChatListener:
         self._username = os.getenv("TS_QUERY_USERNAME", "musicbot")
         self._password = os.getenv("TS_QUERY_PASSWORD", "")
         self._channel = os.getenv("TS_CHANNEL", "")
+        self._audio_nickname = os.getenv(
+            "TS_AUDIO_CLIENT_NICKNAME", "MusicBotAudio"
+        ).strip()
 
         # Exposed for live channel moves
         self._chan = None       # asyncssh channel
@@ -145,24 +148,62 @@ class ChatListener:
         if cid is None:
             return False
 
-        # Move the TS6 desktop client (audio source) via WebQuery
-        try:
-            ts_clid = await self.client.get_own_client_id()
-            await self.client.post("clientmove", {"clid": ts_clid, "cid": cid})
-        except Exception as e:
-            log.warning("Could not move TS6 client: %s", e)
+        old_cid = getattr(self.client, "_channel_id", None)
+        audio_clid = await self.client.find_client_id_by_nickname(
+            self._audio_nickname
+        )
+        if audio_clid is None:
+            log.error(
+                "Refusing channel move: audio client %r is not online",
+                self._audio_nickname,
+            )
+            return False
 
-        # Move the SSH query session
-        if self._chan and self._session and self._clid:
+        web_clid = await self.client.get_own_client_id()
+        ssh_moved = False
+        try:
+            # Keep all three participants together: desktop audio client,
+            # WebQuery sender and SSH Query command listener.
+            await self.client.move_client(audio_clid, cid)
+            if web_clid != audio_clid:
+                await self.client.move_client(web_clid, cid)
+
+            if not (self._chan and self._session and self._clid):
+                raise RuntimeError("SSH query listener is not ready")
             resp = await self._session.cmd(
                 self._chan, f"clientmove clid={self._clid} cid={cid}"
             )
+            if "error id=0" not in resp and "error id=770" not in resp:
+                raise RuntimeError(f"SSH clientmove failed: {resp}")
+            ssh_moved = True
             log.info("SSH query moved to %s (cid=%s): %s", channel_name, cid, resp)
 
             # Re-register for text events in the new channel
             await self._session.cmd(self._chan, "servernotifyregister event=textchannel")
             await self._session.cmd(self._chan, "servernotifyregister event=textprivate")
             log.info("Re-registered text events in %s", channel_name)
+        except Exception as e:
+            log.error("Channel move to %s failed, rolling back: %s", channel_name, e)
+            if old_cid:
+                for clid in (audio_clid, web_clid):
+                    try:
+                        await self.client.move_client(clid, old_cid)
+                    except Exception as rollback_error:
+                        log.error("Client rollback failed for clid=%s: %s", clid, rollback_error)
+                if ssh_moved:
+                    try:
+                        await self._session.cmd(
+                            self._chan, f"clientmove clid={self._clid} cid={old_cid}"
+                        )
+                        await self._session.cmd(
+                            self._chan, "servernotifyregister event=textchannel"
+                        )
+                        await self._session.cmd(
+                            self._chan, "servernotifyregister event=textprivate"
+                        )
+                    except Exception as rollback_error:
+                        log.error("SSH query rollback failed: %s", rollback_error)
+            return False
 
         self._channel = channel_name
         self.client._channel_id = cid

@@ -77,16 +77,30 @@ async def main():
     listener.on_message = on_message
 
     channel = os.getenv("TS_CHANNEL", "")
-    log.info("Bot started. Channel: %s", channel)
+    channel_id = os.getenv("TS_CHANNEL_ID", "").strip()
+    log.info("Bot started. Channel: %s (cid=%s)", channel, channel_id or "auto")
 
     # Move the serverquery session into the target channel so messages route correctly
-    if channel:
+    if channel_id or channel:
         try:
-            ok = await ts_client.join_channel(channel)
+            ok = (
+                await ts_client.join_channel_id(channel_id)
+                if channel_id
+                else await ts_client.join_channel(channel)
+            )
             if ok:
-                log.info("Query session joined channel: %s", channel)
+                if channel_id:
+                    try:
+                        channel_info = await ts_client.get_channel_info(int(channel_id))
+                        resolved = channel_info.get("body", [{}])[0].get("channel_name")
+                        if resolved:
+                            channel = resolved
+                    except Exception:
+                        pass
+                listener._channel = channel or f"cid={channel_id}"
+                log.info("Query session joined channel: %s (cid=%s)", channel, ts_client._channel_id)
             else:
-                log.warning("Channel not found: %s", channel)
+                log.warning("Channel not found: %s (cid=%s)", channel, channel_id)
         except Exception as e:
             log.warning("Could not join channel: %s", e)
 

@@ -1,4 +1,5 @@
 import asyncio
+import unittest.mock
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,8 +51,10 @@ async def test_listener_stop_terminates_loop():
 async def test_move_to_channel_updates_both_clients():
     client = MagicMock()
     client.find_channel_id = AsyncMock(return_value="7")
+    client.find_client_id_by_nickname = AsyncMock(return_value="6")
     client.get_own_client_id = AsyncMock(return_value="2")
-    client.post = AsyncMock()
+    client.move_client = AsyncMock()
+    client._channel_id = "1"
     session = MagicMock()
     session.cmd = AsyncMock(return_value="error id=0 msg=ok")
     listener = ChatListener(client, AsyncMock())
@@ -60,6 +63,21 @@ async def test_move_to_channel_updates_both_clients():
     listener._clid = "9"
 
     assert await listener.move_to_channel("Music") is True
-    client.post.assert_awaited_once_with("clientmove", {"clid": "2", "cid": "7"})
+    assert client.move_client.await_args_list[:2] == [
+        unittest.mock.call("6", "7"),
+        unittest.mock.call("2", "7"),
+    ]
     assert session.cmd.await_count == 3
     assert client._channel_id == "7"
+
+
+@pytest.mark.asyncio
+async def test_move_refuses_to_split_clients_when_audio_client_is_offline():
+    client = MagicMock()
+    client.find_channel_id = AsyncMock(return_value="7")
+    client.find_client_id_by_nickname = AsyncMock(return_value=None)
+    client.move_client = AsyncMock()
+    listener = ChatListener(client, AsyncMock())
+
+    assert await listener.move_to_channel("Music") is False
+    client.move_client.assert_not_awaited()

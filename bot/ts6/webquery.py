@@ -77,6 +77,17 @@ class WebQueryClient:
         result = await self.get("whoami")
         return result["body"][0]["client_id"]
 
+    async def find_client_id_by_nickname(self, nickname: str) -> str | None:
+        """Return an online client's clid by exact, case-insensitive nickname."""
+        wanted = nickname.strip().casefold()
+        if not wanted:
+            return None
+        result = await self.get_clients()
+        for client in result.get("body", []):
+            if str(client.get("client_nickname", "")).casefold() == wanted:
+                return str(client["clid"])
+        return None
+
     async def find_channel_id(self, channel_name: str) -> str | None:
         """Returns the cid for the first channel matching channel_name, or None."""
         result = await self.get_channels()
@@ -90,16 +101,30 @@ class WebQueryClient:
         cid = await self.find_channel_id(channel_name)
         if cid is None:
             return False
+        return await self.join_channel_id(cid)
+
+    async def join_channel_id(self, channel_id: str | int) -> bool:
+        """Move this WebQuery session by stable channel ID."""
+        cid = str(channel_id).strip()
+        if not cid.isdigit():
+            return False
         clid = await self.get_own_client_id()
         try:
-            await self.post("clientmove", {"clid": clid, "cid": cid})
+            await self.move_client(clid, cid)
         except Exception:
-            pass  # 770 = already member of channel is OK
+            return False
         self._channel_id = cid  # store for send_channel_message
         return True
 
-    async def move_client(self, client_id: int, channel_id: int) -> dict:
-        return await self.post("clientmove", {"clid": client_id, "cid": channel_id})
+    async def move_client(self, client_id: str | int, channel_id: str | int) -> dict:
+        result = await self.post(
+            "clientmove", {"clid": str(client_id), "cid": str(channel_id)}
+        )
+        status = result.get("status", {}) if isinstance(result, dict) else {}
+        code = int(status.get("code", 0))
+        if code not in (0, 770):
+            raise RuntimeError(status.get("message") or f"clientmove failed ({code})")
+        return result
 
     async def get_channel_info(self, channel_id: int) -> dict:
         return await self.get("channelinfo", {"cid": channel_id})

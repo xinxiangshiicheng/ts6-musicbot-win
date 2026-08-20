@@ -114,6 +114,15 @@ async def test_get_channels(client):
 
 
 @pytest.mark.asyncio
+async def test_find_client_id_by_nickname(client):
+    client.session = FakeSession(gets=[{"body": [
+        {"client_nickname": "Alice", "clid": "3"},
+        {"client_nickname": "MusicBotAudio", "clid": "6"},
+    ]}])
+    assert await client.find_client_id_by_nickname("musicbotaudio") == "6"
+
+
+@pytest.mark.asyncio
 async def test_join_channel_moves_client(client):
     session = FakeSession(
         gets=[
@@ -124,6 +133,18 @@ async def test_join_channel_moves_client(client):
     )
     client.session = session
     assert await client.join_channel("TendroAudio") is True
+    assert client._channel_id == "7"
+    assert session.post_calls[0][1] == {"clid": "2", "cid": "7"}
+
+
+@pytest.mark.asyncio
+async def test_join_channel_id_uses_stable_id(client):
+    session = FakeSession(
+        gets=[{"body": [{"client_id": "2"}]}],
+        posts=[{"status": {"code": 0}}],
+    )
+    client.session = session
+    assert await client.join_channel_id("7") is True
     assert client._channel_id == "7"
     assert session.post_calls[0][1] == {"clid": "2", "cid": "7"}
 
