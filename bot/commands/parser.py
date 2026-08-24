@@ -7,6 +7,7 @@ Commands:
   !search <关键词> [source]  搜索网易云/QQ音乐
   !pick <序号>               选择搜索结果
   !playlist <链接/ID>        解析网易云歌单
+  !daily [all]              网易云每日推荐
   !local [关键词]            列出/搜索本地音乐
   !vip                       查看VIP登录状态
   !skip                      跳过当前曲目
@@ -154,6 +155,9 @@ class CommandParser:
             "!search": self._cmd_search,
             "!pick": self._cmd_pick,
             "!playlist": self._cmd_playlist,
+            "!daily": self._cmd_daily,
+            "!recommend": self._cmd_daily,
+            "!日推": self._cmd_daily,
             "!local": self._cmd_local,
             "!vip": self._cmd_vip,
             "!skip": self._cmd_skip,
@@ -315,6 +319,39 @@ class CommandParser:
         except Exception as e:
             await self.ts.send_channel_message(f"歌单解析失败: {e}")
 
+    async def _cmd_daily(self, sender: str, args: str) -> None:
+        """Show or enqueue the logged-in NetEase account's daily songs."""
+        try:
+            from sources.netease import get_daily_recommendations
+
+            limit = max(1, min(100, int(os.getenv('NETEASE_DAILY_LIMIT', '30'))))
+            name, tracks = await get_daily_recommendations(limit=limit)
+            if not tracks:
+                await self.ts.send_channel_message("今日暂无网易云日推。")
+                return
+            _playlist_cache[sender] = (name, tracks)
+            _selection_context[sender] = ('playlist', tracks)
+
+            if args.strip().lower() == 'all':
+                await self._pick_all_playlist(sender)
+                return
+
+            lines = []
+            for i, track in enumerate(tracks[:10], 1):
+                mins, secs = divmod(track.duration, 60)
+                badge = " [VIP]" if track.requires_vip else ""
+                lines.append(
+                    f"{i}. {track.name} - {track.artist} ({mins}:{secs:02d}){badge}"
+                )
+            if len(tracks) > 10:
+                lines.append(f"... 今日共 {len(tracks)} 首")
+            await self.ts.send_channel_message(
+                "[网易云日推]\n" + "\n".join(lines)
+                + "\n\n发送 !pick <序号> 播放单首，!pick all 全部加入"
+            )
+        except Exception as e:
+            await self.ts.send_channel_message(f"日推获取失败: {e}")
+
     # ── Bilibili 直接播放 ─────────────────────────────────────────
 
     async def _cmd_bili(self, sender: str, args: str) -> None:
@@ -345,7 +382,7 @@ class CommandParser:
                     f"正在加入全部 {len(pages)} 个分P..."
                 )
                 for i, p in enumerate(pages):
-                    page_url = f"{bvid_input}?p={p['page']}"
+                    page_url = p['play_url']
                     track, local_path = await download_bilibili(page_url)
                     track['local_path'] = local_path
                     pos = await self.player.enqueue(track)
@@ -359,7 +396,9 @@ class CommandParser:
             elif option.startswith("p") and option[1:].isdigit():
                 # Play specific part
                 page_num = int(option[1:])
-                page_url = f"{bvid_input}?p={page_num}"
+                if page_num < 1 or page_num > len(pages):
+                    raise ValueError(f"序号超出范围，可用 1-{len(pages)}")
+                page_url = pages[page_num - 1]['play_url']
                 await self.ts.send_channel_message(f"正在解析 P{page_num}...")
                 track, local_path = await download_bilibili(page_url, self._make_progress_cb())
                 track['local_path'] = local_path
@@ -1039,11 +1078,12 @@ class CommandParser:
             body = (
                 "| 指令 | 功能 |\n"
                 "| --- | --- |\n"
-                "| `!play <词/URL/BV/歌单>` | 智能识别播放 |\n"
-                "| `!bili <BV> [all/p2]` | B站视频与多P |\n"
+                "| `!play <词/URL/BV/AV/SS/EP/MD/歌单>` | 智能识别播放 |\n"
+                "| `!bili <BV/AV/SS/EP/MD> [all/p2]` | B站视频、剧集与多P |\n"
                 "| `!search <词> [netease/tencent]` | 搜索音乐 |\n"
                 "| `!pick <序号/all>` | 选择结果或整单加入 |\n"
                 "| `!playlist <链接/ID>` | 网易云歌单 |\n"
+                "| `!daily [all]` | 网易云日推 |\n"
                 "| `!local [关键词]` | 本地音乐 |"
             )
             cards = render_markdown_cards(body, title=":headphones: 播放与搜索")

@@ -151,6 +151,27 @@ async def test_playlist_command_rejects_song_url_without_network_call(setup):
 
 
 @pytest.mark.asyncio
+async def test_daily_recommendations_support_selection_and_all(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    tracks = [
+        TrackInfo(id="1", name="Daily One", artist="Artist", source="netease", duration=60),
+        TrackInfo(id="2", name="Daily Two", artist="Artist", source="netease", duration=90),
+    ]
+    with patch(
+        "sources.netease.get_daily_recommendations",
+        AsyncMock(return_value=("每日推荐", tracks)),
+    ):
+        await parser.handle("alice", "!日推")
+        assert parser_module._selection_context["alice"] == ('playlist', tracks)
+        assert "Daily One" in ts.send_channel_message.await_args.args[0]
+
+        await parser.handle("alice", "!daily all")
+    player.enqueue_many.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_skip_delegates(setup):
     parser, player, ts = setup
     await parser.handle("alice", "!skip")

@@ -12,6 +12,27 @@ from sources.netease import (
     is_netease_playlist,
     is_netease_song,
 )
+from sources.bilibili import is_bilibili_input
+
+
+@pytest.mark.parametrize("value", [
+    "BV1VJ8S6BEPn",
+    "av170001",
+    "ss116324",
+    "ep2609318",
+    "md28237119",
+    "https://www.bilibili.com/video/BV1VJ8S6BEPn?p=2",
+    "https://www.bilibili.com/bangumi/play/ss116324",
+    "https://www.bilibili.com/bangumi/play/ep2609318",
+    "https://b23.tv/example",
+])
+def test_bilibili_input_variants(value):
+    assert is_bilibili_input(value)
+
+
+def test_bilibili_input_rejects_unrelated_text():
+    assert not is_bilibili_input("play some music")
+    assert not is_bilibili_input("https://example.com/video/123")
 
 
 @pytest.mark.parametrize("url", [

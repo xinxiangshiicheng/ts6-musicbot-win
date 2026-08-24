@@ -4,7 +4,8 @@ Bilibili audio extraction via direct API calls.
 yt-dlp is unreliable with Bilibili (HTTP 412), so we use the Bilibili API directly.
 Flow: parse BV/AV → view API (get cid) → playurl API (DASH audio) → download → ffmpeg convert.
 
-Supports BV号, AV号, full bilibili.com URLs, and multi-part videos (分P).
+Supports BV/AV, bangumi SS/EP, full bilibili.com URLs, short links, and
+multi-part videos (分P).
 
 VIP support:
   Set BILI_SESSDATA env var to unlock Hi-Res/FLAC/Dolby audio (requires 大会员).
@@ -17,7 +18,9 @@ import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
@@ -28,6 +31,9 @@ log = logging.getLogger(__name__)
 # ── URL patterns ────────────────────────────────────────────────────
 _BV_RE = re.compile(r'BV[a-zA-Z0-9]{10}', re.IGNORECASE)
 _AV_RE = re.compile(r'av\d+', re.IGNORECASE)
+_SS_RE = re.compile(r'(?<![a-zA-Z])ss(\d+)', re.IGNORECASE)
+_EP_RE = re.compile(r'(?<![a-zA-Z])ep(\d+)', re.IGNORECASE)
+_MD_RE = re.compile(r'(?<![a-zA-Z])md(\d+)', re.IGNORECASE)
 
 _HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -38,6 +44,19 @@ _HEADERS = {
 # API endpoints
 _API_VIEW = 'https://api.bilibili.com/x/web-interface/view'
 _API_PLAYURL = 'https://api.bilibili.com/x/player/playurl'
+_API_PLAYURL_WBI = 'https://api.bilibili.com/x/player/wbi/playurl'
+_API_PGC_SEASON = 'https://api.bilibili.com/pgc/view/web/season'
+_API_PGC_PLAYURL = 'https://api.bilibili.com/pgc/player/web/playurl'
+_API_PGC_MEDIA = 'https://api.bilibili.com/pgc/review/user'
+
+_WBI_MIXIN_TABLE = (
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+)
+_wbi_key: str | None = None
+_wbi_key_time = 0.0
 
 # VIP cookie — loaded lazily
 _sessdata: str | None = None
@@ -130,12 +149,64 @@ async def check_vip_status(session: aiohttp.ClientSession) -> bool:
         return False
 
 
+async def report_bilibili_play(track: dict, played_seconds: int) -> bool:
+    """Report actual playback progress to the logged-in Bilibili account."""
+    sessdata = _get_sessdata()
+    aid = int(track.get('_aid') or 0)
+    cid = int(track.get('_cid') or 0)
+    if not sessdata or not aid or not cid or played_seconds <= 0:
+        return False
+
+    duration = max(played_seconds, int(track.get('duration') or 0))
+    ep_id = int(track.get('_ep_id') or 0)
+    season_id = int(track.get('_season_id') or 0)
+    csrf = os.getenv('BILI_BILI_JCT', os.getenv('BILI_JCT', '')).strip()
+    data = {
+        'aid': aid,
+        'bvid': track.get('_bvid') or '',
+        'cid': cid,
+        'played_time': played_seconds,
+        'realtime': played_seconds,
+        'real_played_time': played_seconds,
+        'video_duration': duration,
+        'last_play_progress_time': played_seconds,
+        'max_play_progress_time': played_seconds,
+        'start_ts': max(0, int(__import__('time').time()) - played_seconds),
+        'type': 4 if ep_id else 3,
+        'dt': 2,
+        'play_type': 4,
+        'csrf': csrf,
+    }
+    if ep_id:
+        data['epid'] = ep_id
+    if season_id:
+        data['sid'] = season_id
+    headers = _get_headers_with_cookie()
+    headers['Referer'] = str(track.get('webpage_url') or _HEADERS['Referer'])
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                'https://api.bilibili.com/x/click-interface/web/heartbeat',
+                data=data,
+                headers=headers,
+            ) as resp:
+                result = await resp.json(content_type=None)
+        ok = result.get('code') == 0
+        if not ok:
+            log.warning("Bilibili history report rejected: %s", result)
+        return ok
+    except Exception as exc:
+        log.warning("Bilibili history report failed: %s", exc)
+        return False
+
+
 def is_bilibili_input(text: str) -> bool:
-    """Check if text is a Bilibili BV号, AV号, or URL."""
+    """Check if text is a supported Bilibili media ID or URL."""
     text = text.strip()
-    if _BV_RE.search(text) or _AV_RE.search(text):
+    if any(pattern.search(text) for pattern in (_BV_RE, _AV_RE, _SS_RE, _EP_RE, _MD_RE)):
         return True
-    if 'bilibili.com' in text and '/video/' in text:
+    if 'bilibili.com' in text and ('/video/' in text or '/bangumi/play/' in text):
         return True
     if 'b23.tv' in text:
         return True
@@ -143,18 +214,63 @@ def is_bilibili_input(text: str) -> bool:
 
 
 async def _api_get(session: aiohttp.ClientSession, url: str,
-                   params: dict) -> dict:
+                   params: dict, *, use_cookie: bool = True) -> dict:
     """Make a GET request to Bilibili API with proper headers and optional cookie."""
-    headers = _get_headers_with_cookie()
+    headers = _get_headers_with_cookie() if use_cookie else dict(_HEADERS)
     log.debug("Bilibili API: %s params=%s", url.split('/')[-1], {k: v for k, v in params.items() if k != 'bvid'})
     async with session.get(url, params=params, headers=headers) as resp:
-        data = await resp.json()
+        try:
+            data = await resp.json(content_type=None)
+        except Exception as exc:
+            body = await resp.text(errors='ignore')
+            raise ValueError(
+                f"Bilibili API HTTP {resp.status}: {body[:100] or 'empty response'}"
+            ) from exc
     code = data.get('code')
     if code != 0:
         msg = data.get('message', 'unknown')
         log.error("Bilibili API error: code=%s msg=%s url=%s", code, msg, url)
         raise ValueError(f"Bilibili API error: {msg} (code={code})")
-    return data['data']
+    return data.get('data') or data.get('result') or {}
+
+
+async def _sign_wbi(session: aiohttp.ClientSession, params: dict) -> dict:
+    """Sign WBI parameters using the current rotating public image keys."""
+    global _wbi_key, _wbi_key_time
+    if not _wbi_key or time.time() - _wbi_key_time > 3600:
+        nav = await _api_get(
+            session, 'https://api.bilibili.com/x/web-interface/nav', {}
+        )
+        wbi_img = nav.get('wbi_img') or {}
+        img_key = Path(urlsplit(wbi_img.get('img_url') or '').path).stem
+        sub_key = Path(urlsplit(wbi_img.get('sub_url') or '').path).stem
+        lookup = img_key + sub_key
+        if len(lookup) < 64:
+            raise ValueError("Bilibili WBI 密钥缺失")
+        _wbi_key = ''.join(lookup[i] for i in _WBI_MIXIN_TABLE)[:32]
+        _wbi_key_time = time.time()
+
+    signed = {**params, 'wts': int(time.time())}
+    signed = {
+        key: ''.join(ch for ch in str(value) if ch not in "!'()*")
+        for key, value in sorted(signed.items())
+    }
+    query = urlencode(signed)
+    signed['w_rid'] = hashlib.md5(f'{query}{_wbi_key}'.encode()).hexdigest()
+    return signed
+
+
+async def _expand_short_url(session: aiohttp.ClientSession, text: str) -> str:
+    """Expand a b23.tv share URL before parsing its media identifier."""
+    if 'b23.tv' not in text.lower():
+        return text
+    match = re.search(r'https?://b23\.tv/[^\s]+', text, re.IGNORECASE)
+    if not match:
+        return text
+    async with session.get(
+        match.group(0), headers=_HEADERS, allow_redirects=True
+    ) as resp:
+        return str(resp.url)
 
 
 async def _get_video_info(session: aiohttp.ClientSession,
@@ -163,7 +279,82 @@ async def _get_video_info(session: aiohttp.ClientSession,
 
     Returns dict with: bvid, aid, title, duration, cid, pages, owner.
     """
-    text = text.strip()
+    text = (await _expand_short_url(session, text.strip())).strip()
+
+    ss_match = _SS_RE.search(text)
+    ep_match = _EP_RE.search(text)
+    md_match = _MD_RE.search(text)
+    if ss_match or ep_match or md_match:
+        if md_match:
+            media_result = await _api_get(
+                session, _API_PGC_MEDIA, {'media_id': md_match.group(1)}
+            )
+            media = media_result.get('media') or {}
+            lookup_key = 'season_id'
+            lookup_id = str(media.get('season_id') or '')
+            if not lookup_id:
+                raise ValueError(f"Bilibili 无法从 md{md_match.group(1)} 解析剧集")
+        else:
+            lookup_key = 'ep_id' if ep_match else 'season_id'
+            lookup_id = (ep_match or ss_match).group(1)
+        season = await _api_get(
+            session, _API_PGC_SEASON, {lookup_key: lookup_id}
+        )
+        episodes = season.get('episodes') or []
+        if not episodes:
+            raise ValueError(f"Bilibili 剧集为空: {lookup_key}={lookup_id}")
+
+        if ep_match:
+            selected = next(
+                (ep for ep in episodes if str(ep.get('id') or ep.get('ep_id')) == lookup_id),
+                None,
+            )
+            if selected is None:
+                raise ValueError(f"Bilibili 未找到剧集 ep{lookup_id}")
+        else:
+            selected = episodes[0]
+
+        season_title = season.get('title') or '番剧'
+
+        def episode_title(ep: dict) -> str:
+            short = str(ep.get('title') or '').strip()
+            long = str(ep.get('long_title') or '').strip()
+            detail = ' - '.join(part for part in (short, long) if part)
+            return f"{season_title} | {detail}" if detail else season_title
+
+        pages = []
+        for index, ep in enumerate(episodes, 1):
+            ep_id = int(ep.get('id') or ep.get('ep_id') or 0)
+            pages.append({
+                'page': index,
+                'part': episode_title(ep),
+                'cid': int(ep['cid']),
+                'duration': int(ep.get('duration') or 0) // 1000,
+                'bvid': ep.get('bvid') or '',
+                'aid': int(ep.get('aid') or 0),
+                'ep_id': ep_id,
+                'season_id': int(
+                    season.get('season_id')
+                    or (lookup_id if lookup_key == 'season_id' else 0)
+                ),
+                'play_url': ep.get('share_url') or ep.get('link') or f"https://www.bilibili.com/bangumi/play/ep{ep_id}",
+            })
+
+        selected_ep_id = int(selected.get('id') or selected.get('ep_id') or 0)
+        return {
+            'bvid': selected.get('bvid') or '',
+            'aid': int(selected.get('aid') or 0),
+            'title': episode_title(selected),
+            'duration': int(selected.get('duration') or 0) // 1000,
+            'cid': int(selected['cid']),
+            'pages': pages,
+            'owner': season_title,
+            'pic': selected.get('cover') or season.get('cover') or '',
+            'is_pgc': True,
+            'ep_id': selected_ep_id,
+            'season_id': int(season.get('season_id') or 0),
+            'webpage_url': selected.get('share_url') or selected.get('link') or f"https://www.bilibili.com/bangumi/play/ep{selected_ep_id}",
+        }
     params = {}
 
     bv_match = _BV_RE.search(text)
@@ -187,11 +378,15 @@ async def _get_video_info(session: aiohttp.ClientSession,
         'pages': data.get('pages', []),
         'owner': data.get('owner', {}).get('name', ''),
         'pic': data.get('pic', ''),
+        'is_pgc': False,
+        'ep_id': 0,
+        'season_id': 0,
+        'webpage_url': f"https://www.bilibili.com/video/{data['bvid']}",
     }
 
 
 async def _get_audio_url(session: aiohttp.ClientSession,
-                          bvid: str, cid: int) -> str:
+                          info: dict, cid: int) -> str:
     """Get the best audio stream URL via the playurl API.
 
     With SESSDATA (大会员): tries Hi-Res/FLAC/Dolby first.
@@ -203,26 +398,48 @@ async def _get_audio_url(session: aiohttp.ClientSession,
     # Try with Hi-Res fnval first (requires SESSDATA + VIP), fall back to basic
     fnval_to_try = [16]  # basic DASH always works
     if is_vip and sessdata:
-        fnval_to_try = [17168, 16]  # try Hi-Res first, then basic
+        fnval_to_try = [4048, 16]  # current DASH + Hi-Res/Dolby, then basic
 
     data = None
     for fnval in fnval_to_try:
         params = {
-            'bvid': bvid,
             'cid': cid,
             'fnval': fnval,
             'fnver': 0,
             'fourk': 1,
             'qn': 127,
         }
+        if info.get('is_pgc'):
+            params['avid'] = info['aid']
+            params['ep_id'] = info.get('ep_id')
+            endpoint = _API_PGC_PLAYURL
+        else:
+            params['bvid'] = info['bvid']
+            # The legacy endpoint currently returns HTTP 412 for valid logged-in
+            # accounts. WBI is accepted for the same stream even without a WBI
+            # signature, so it is the primary endpoint now.
+            endpoint = _API_PLAYURL_WBI
+            params = await _sign_wbi(session, params)
         try:
-            data = await _api_get(session, _API_PLAYURL, params)
-            break  # success
-        except ValueError as e:
-            if 'code=-400' in str(e) or 'code=-101' in str(e):
-                log.debug("fnval=%d not available, trying fallback", fnval)
-                continue
-            raise
+            data = await _api_get(session, endpoint, params)
+            break
+        except ValueError as logged_error:
+            log.warning("Bilibili logged playurl failed, retrying as guest: %s", logged_error)
+            try:
+                data = await _api_get(session, endpoint, params, use_cookie=False)
+                break
+            except ValueError:
+                if not info.get('is_pgc'):
+                    try:
+                        data = await _api_get(
+                            session, _API_PLAYURL, params, use_cookie=False
+                        )
+                        break
+                    except ValueError:
+                        pass
+                if fnval != fnval_to_try[-1]:
+                    continue
+                raise logged_error
 
     if data is None:
         raise ValueError("无法获取音频流（所有格式尝试均失败）")
@@ -359,17 +576,20 @@ async def resolve_bilibili(text: str) -> dict:
                     title = p.get('part', title)
                     break
 
-        audio_url = await _get_audio_url(session, info['bvid'], cid)
+        audio_url = await _get_audio_url(session, info, cid)
 
     return {
         'url': audio_url,
         'title': title,
         'duration': info['duration'],
-        'webpage_url': f"https://www.bilibili.com/video/{info['bvid']}",
+        'webpage_url': info['webpage_url'],
         'uploader': info['owner'],
         'source': 'bilibili',
         '_bvid': info['bvid'],
+        '_aid': info['aid'],
         '_cid': cid,
+        '_ep_id': info.get('ep_id', 0),
+        '_season_id': info.get('season_id', 0),
     }
 
 
@@ -384,15 +604,20 @@ async def get_bilibili_pages(text: str) -> list[dict]:
     pages = info.get('pages', [])
     result = []
     for p in pages:
-        result.append({
+        item = {
             'page': p.get('page', 1),
             'part': p.get('part', f"P{p.get('page', 1)}"),
             'cid': p['cid'],
             'duration': p.get('duration', 0),
-            'bvid': info['bvid'],
+            'bvid': p.get('bvid') or info['bvid'],
+            'aid': p.get('aid') or info['aid'],
             'title': info['title'],
             'uploader': info['owner'],
-        })
+            'ep_id': p.get('ep_id', 0),
+            'season_id': p.get('season_id', 0),
+            'play_url': p.get('play_url') or f"https://www.bilibili.com/video/{info['bvid']}?p={p.get('page', 1)}",
+        }
+        result.append(item)
     return result
 
 
@@ -438,7 +663,7 @@ async def download_bilibili(text: str, progress_cb=None) -> tuple[dict, str]:
         else:
             if progress_cb:
                 await progress_cb(10)
-            audio_url = await _get_audio_url(session, info['bvid'], cid)
+            audio_url = await _get_audio_url(session, info, cid)
             if progress_cb:
                 await progress_cb(25)
             local_path = await _download_audio(session, audio_url, output_base)
@@ -450,9 +675,14 @@ async def download_bilibili(text: str, progress_cb=None) -> tuple[dict, str]:
         'url': audio_url,
         'title': title,
         'duration': duration,
-        'webpage_url': f"https://www.bilibili.com/video/{info['bvid']}",
+        'webpage_url': info['webpage_url'],
         'uploader': info['owner'],
         'source': 'bilibili',
         'local_path': local_path,
+        '_bvid': info['bvid'],
+        '_aid': info['aid'],
+        '_cid': cid,
+        '_ep_id': info.get('ep_id', 0),
+        '_season_id': info.get('season_id', 0),
     }
     return track, local_path

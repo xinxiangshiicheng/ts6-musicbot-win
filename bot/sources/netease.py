@@ -352,6 +352,68 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
     return name, tracks
 
 
+async def get_daily_recommendations(limit: int = 30) -> tuple[str, list[TrackInfo]]:
+    """Return the logged-in account's daily song recommendations."""
+    music_u = _get_music_u()
+    if not music_u:
+        raise ValueError("未配置 NETEASE_MUSIC_U，无法获取个人日推")
+
+    headers = dict(_NETEASE_HEADERS)
+    headers['Cookie'] = f'MUSIC_U={music_u}'
+    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
+        async with session.get(
+            'https://music.163.com/api/v3/discovery/recommend/songs',
+            headers=headers,
+        ) as resp:
+            resp.raise_for_status()
+            result = await resp.json(content_type=None)
+
+    if result.get('code') != 200:
+        raise ValueError(f"获取网易云日推失败 (code={result.get('code')})")
+    songs = (result.get('data') or {}).get('dailySongs') or result.get('recommend') or []
+    tracks = [_track_info_from_netease_song(song) for song in songs[:max(1, limit)]]
+    return "每日推荐", tracks
+
+
+async def report_netease_play(track_id: str, played_seconds: int,
+                              source_id: str = "") -> bool:
+    """Scrobble a real play to NetEase without affecting playback on failure."""
+    if not _get_music_u() or played_seconds <= 0:
+        return False
+
+    def _report():
+        _init_netease_session()
+        from pyncm.apis import WeapiCryptoRequest
+
+        @WeapiCryptoRequest
+        def _weblog():
+            payload = [{
+                'action': 'play',
+                'json': {
+                    'download': 0,
+                    'end': 'playend',
+                    'id': int(track_id),
+                    'sourceId': source_id,
+                    'time': int(played_seconds),
+                    'type': 'song',
+                    'wifi': 0,
+                },
+            }]
+            return '/weapi/feedback/weblog', {'logs': json.dumps(payload)}
+
+        return _weblog()
+
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(_report), timeout=15)
+        ok = isinstance(result, dict) and result.get('code') == 200
+        if not ok:
+            log.warning("NetEase history report rejected: %s", result)
+        return ok
+    except Exception as exc:
+        log.warning("NetEase history report failed: %s", exc)
+        return False
+
+
 def _track_info_from_netease_song(song: dict) -> TrackInfo:
     """Normalize modern (ar/al/dt) and legacy (artists/album/duration) data."""
     track_id = str(song.get('id') or '')

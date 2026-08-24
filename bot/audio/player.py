@@ -114,6 +114,7 @@ class AudioPlayer:
 
         self._position_base = 0.0
         self._position_started_at: float | None = None
+        self._history_played_seconds = 0.0
         self.output_underflows = 0
 
     # ── Queue lifecycle ──────────────────────────────────────────
@@ -248,8 +249,7 @@ class AudioPlayer:
         if self._current_track is None or self._paused:
             return False
         position = self.current_position()
-        self._position_base = position
-        self._position_started_at = None
+        self._close_active_segment(position=position)
         self._seek_target = position
         self._paused = True
         self._resume_event.clear()
@@ -275,12 +275,14 @@ class AudioPlayer:
     async def seek(self, seconds: float, *, relative: bool = False) -> float:
         if self._current_track is None:
             raise ValueError("当前没有播放。")
-        target = self.current_position() + seconds if relative else seconds
+        current = self.current_position()
+        target = current + seconds if relative else seconds
         duration = float(self._current_track.get("duration") or 0)
         if duration > 0:
             target = min(target, max(0.0, duration - 0.1))
         target = max(0.0, target)
 
+        self._close_active_segment(position=current)
         self._seek_target = target
         self._skip_requested = False
         self._position_base = target
@@ -300,6 +302,51 @@ class AudioPlayer:
             except OSError:
                 pass
 
+    def _close_active_segment(self, *, position: float | None = None) -> None:
+        """Account for one actually-playing segment, excluding pauses/seeks."""
+        started_at = self._position_started_at
+        if started_at is None:
+            if position is not None:
+                self._position_base = position
+            return
+        elapsed = max(0.0, time.monotonic() - started_at)
+        self._history_played_seconds += elapsed
+        if position is None:
+            self._position_base += elapsed
+        else:
+            self._position_base = position
+        duration = float((self._current_track or {}).get('duration') or 0)
+        if duration > 0:
+            self._position_base = min(self._position_base, duration)
+        self._position_started_at = None
+
+    async def _report_history(self, track: dict, played_seconds: int) -> None:
+        """Best-effort account history reporting; never breaks the queue."""
+        if played_seconds <= 0:
+            return
+        source = track.get('source')
+        try:
+            if source == 'bilibili':
+                from sources.bilibili import report_bilibili_play
+                ok = await report_bilibili_play(track, played_seconds)
+            elif source == 'netease' and track.get('track_id'):
+                from sources.netease import report_netease_play
+                ok = await report_netease_play(
+                    str(track['track_id']), played_seconds,
+                    str(track.get('playlist_id') or ''),
+                )
+            else:
+                return
+            log.info(
+                "%s history report %s (%ss): %s",
+                source,
+                'ok' if ok else 'skipped/failed',
+                played_seconds,
+                track.get('title', '?'),
+            )
+        except Exception as exc:
+            log.warning("History report failed for %s: %s", track.get('title', '?'), exc)
+
     # ── Single worker ────────────────────────────────────────────
 
     async def _play_loop(self) -> None:
@@ -311,6 +358,7 @@ class AudioPlayer:
                 self._skip_requested = False
                 self._seek_target = None
                 start_at = 0.0
+                self._history_played_seconds = 0.0
                 log.info("Playing: %s (queue=%d left)", track.get("title", "?"), len(self.queue))
 
                 try:
@@ -357,7 +405,12 @@ class AudioPlayer:
                         break
                 finally:
                     self._interrupt_current()
-                    self._position_started_at = None
+                    self._close_active_segment()
+                    played_seconds = int(round(self._history_played_seconds))
+                    if played_seconds > 0:
+                        asyncio.create_task(
+                            self._report_history(dict(track), played_seconds)
+                        )
                     self._delete_download(track)
                     self._current_track = None
                     self._skip_requested = False
@@ -571,6 +624,7 @@ class AudioPlayer:
             await asyncio.to_thread(_stream)
             await asyncio.to_thread(proc.wait)
         finally:
+            self._close_active_segment()
             self._track_abort.set()
             await self._cleanup_process(proc)
             if reader:
@@ -596,6 +650,7 @@ class AudioPlayer:
             self._position_started_at = time.monotonic()
             await asyncio.to_thread(proc.wait)
         finally:
+            self._close_active_segment()
             self._track_abort.set()
             await self._cleanup_process(proc)
             if self._current_process is proc:
