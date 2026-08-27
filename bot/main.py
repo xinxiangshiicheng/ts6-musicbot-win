@@ -99,6 +99,24 @@ async def main():
                         pass
                 listener._channel = channel or f"cid={channel_id}"
                 log.info("Query session joined channel: %s (cid=%s)", channel, ts_client._channel_id)
+                # A previous !move or a desktop-client reconnect can leave the
+                # WebQuery sender, SSH listener, and actual audio client split
+                # across channels. Align the desktop audio client at every
+                # startup; the SSH listener joins immediately below.
+                audio_nickname = os.getenv(
+                    "TS_AUDIO_CLIENT_NICKNAME", "MusicBotAudio"
+                ).strip()
+                audio_clid = await ts_client.find_client_id_by_nickname(
+                    audio_nickname
+                )
+                if audio_clid is not None:
+                    await ts_client.move_client(audio_clid, ts_client._channel_id)
+                    log.info(
+                        "Audio client %s aligned to cid=%s",
+                        audio_nickname, ts_client._channel_id,
+                    )
+                else:
+                    log.warning("Audio client is not online: %s", audio_nickname)
             else:
                 log.warning("Channel not found: %s (cid=%s)", channel, channel_id)
         except Exception as e:

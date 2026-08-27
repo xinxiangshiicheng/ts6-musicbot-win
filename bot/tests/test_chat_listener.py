@@ -33,6 +33,24 @@ async def test_query_session_reads_buffered_notification():
 
 
 @pytest.mark.asyncio
+async def test_query_command_does_not_consume_interleaved_chat_notification():
+    session = _TSQuerySession()
+    session.data_received(
+        r"notifytextmessage targetmode=2 msg=!status invokername=Alice" + "\n"
+        + "version=6.0\nerror id=0 msg=ok\n",
+        None,
+    )
+    channel = MagicMock()
+
+    response = await session.cmd(channel, "version", timeout=0.1)
+    notify = await session.wait_for_notify(timeout=0.1)
+
+    assert "version=6.0" in response
+    assert response.endswith("error id=0 msg=ok")
+    assert _parse_notify(notify) == ("Alice", "!status")
+
+
+@pytest.mark.asyncio
 async def test_listener_stop_terminates_loop():
     listener = ChatListener(MagicMock(), AsyncMock())
 
@@ -59,6 +77,7 @@ async def test_move_to_channel_updates_both_clients():
     session.cmd = AsyncMock(return_value="error id=0 msg=ok")
     listener = ChatListener(client, AsyncMock())
     listener._chan = MagicMock()
+    listener._conn = MagicMock()
     listener._session = session
     listener._clid = "9"
 
@@ -67,8 +86,32 @@ async def test_move_to_channel_updates_both_clients():
         unittest.mock.call("6", "7"),
         unittest.mock.call("2", "7"),
     ]
-    assert session.cmd.await_count == 3
+    assert session.cmd.await_count == 0
+    assert client.move_client.await_args_list[:3] == [
+        unittest.mock.call("6", "7"),
+        unittest.mock.call("2", "7"),
+        unittest.mock.call("9", "7"),
+    ]
+    listener._conn.abort.assert_called_once()
     assert client._channel_id == "7"
+
+
+@pytest.mark.asyncio
+async def test_channel_watchdog_repairs_silent_query_drift():
+    client = MagicMock()
+    client._channel_id = "4"
+    client.get = AsyncMock(return_value={"body": [{"cid": "1"}]})
+    session = MagicMock()
+    listener = ChatListener(client, AsyncMock())
+    listener._chan = MagicMock()
+    listener._conn = MagicMock()
+    listener._session = session
+    listener._clid = "9"
+
+    await listener._ensure_listener_channel()
+
+    client.get.assert_awaited_once_with("clientinfo", {"clid": "9"})
+    listener._conn.abort.assert_called_once()
 
 
 @pytest.mark.asyncio
