@@ -453,7 +453,8 @@ async def test_lyric_sends_every_line_in_utf8_safe_pages(setup):
     )
 
     with patch(
-        "sources.netease.get_lyric_netease", AsyncMock(return_value=lyric)
+        "sources.netease.get_lyric_netease_bundle",
+        AsyncMock(return_value={"lrc": lyric, "romanization": ""}),
     ):
         await parser.handle("alice", "!lyric")
 
@@ -478,7 +479,7 @@ async def test_lyric_rejects_non_netease_track_even_with_stale_track_id(setup, s
         "track_id": "stale-netsase-id",
     }
 
-    with patch("sources.netease.get_lyric_netease", AsyncMock()) as get_lyric:
+    with patch("sources.netease.get_lyric_netease_bundle", AsyncMock()) as get_lyric:
         await parser.handle("alice", "!lyric")
 
     get_lyric.assert_not_awaited()
@@ -502,8 +503,10 @@ async def test_lyric_discards_result_if_track_changes_during_fetch(setup):
     player.current_track.side_effect = [netease_track, bilibili_track]
 
     with patch(
-        "sources.netease.get_lyric_netease",
-        AsyncMock(return_value="[00:01.00]不应发送的旧歌词"),
+        "sources.netease.get_lyric_netease_bundle",
+        AsyncMock(return_value={
+            "lrc": "[00:01.00]不应发送的旧歌词", "romanization": ""
+        }),
     ):
         await parser.handle("alice", "!lyric")
 
@@ -530,7 +533,8 @@ async def test_auto_lyric_sends_first_page_then_destination_page(setup):
     player.current_position.side_effect = [0, 200]
 
     with patch(
-        "sources.netease.get_lyric_netease", AsyncMock(return_value=lyric)
+        "sources.netease.get_lyric_netease_bundle",
+        AsyncMock(return_value={"lrc": lyric, "romanization": ""}),
     ), patch("commands.parser.asyncio.sleep", AsyncMock()):
         await parser._run_auto_lyric(track)
 
@@ -556,3 +560,51 @@ async def test_auto_lyric_toggle_is_persisted_and_starts_current_track(setup):
     save.assert_called_once()
     start.assert_awaited_once_with(track)
     assert "自动歌词已开启" in ts.send_channel_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_lyric_displays_timestamp_matched_romanization(setup):
+    parser, player, ts = setup
+    track = {
+        "title": "Japanese Song", "uploader": "Singer",
+        "source": "netease", "track_id": "789",
+    }
+    player.current_track.return_value = track
+    bundle = {
+        "lrc": "[00:01.00]君の声\n[00:05.00]夢を見た",
+        "romanization": "[00:01.02]kimi no koe\n[00:05.01]yume wo mita",
+    }
+    with patch(
+        "sources.netease.get_lyric_netease_bundle", AsyncMock(return_value=bundle)
+    ):
+        await parser.handle("alice", "!lyric")
+
+    message = "\n".join(
+        call.args[0] for call in ts.send_channel_message.await_args_list
+    )
+    assert "君の声\n> *kimi no koe*" in message
+    assert "夢を見た\n> *yume wo mita*" in message
+
+
+def test_auto_lyric_page_turn_precedes_next_page_first_line(setup, monkeypatch):
+    parser, _, _ = setup
+    monkeypatch.setenv("TS_LYRIC_MESSAGE_BYTES", "256")
+    monkeypatch.setenv("AUTO_LYRIC_PAGE_LEAD_SECONDS", "1.5")
+    monkeypatch.setenv("AUTO_LYRIC_LAST_LINE_SECONDS", "3.0")
+    timed = [
+        (float(index * 4), f"第{index:02d}句很长很长的自动歌词内容")
+        for index in range(1, 30)
+    ]
+    pages = parser._timed_lyric_pages(
+        {"title": "Paged", "uploader": "Singer"}, timed
+    )
+
+    assert len(pages) > 1
+    second_display_at = pages[1][0]
+    second_card = pages[1][1]
+    second_first_index = next(
+        index for index in range(1, 30) if f"第{index:02d}句" in second_card
+    )
+    second_first_timestamp = float(second_first_index * 4)
+    assert second_display_at < second_first_timestamp
+    assert second_first_timestamp - second_display_at >= 1.5

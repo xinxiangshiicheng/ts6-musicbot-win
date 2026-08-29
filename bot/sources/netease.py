@@ -698,18 +698,26 @@ async def get_url_netease(track_id: str) -> str:
     raise ValueError(f"无法获取网易云播放链接 (id={track_id})，可能需要 VIP、Cookie 更新或存在地区限制")
 
 
-async def get_lyric_netease(track_id: str) -> str:
-    """Get lyrics for a Netease track. Returns LRC format text."""
+async def get_lyric_netease_bundle(track_id: str) -> dict[str, str]:
+    """Get original, translated and romanized NetEase LRC tracks."""
     loop = asyncio.get_running_loop()
 
     def _get():
         _init_netease_session()
         from pyncm.apis.track import GetTrackLyrics
         result = GetTrackLyrics(track_id)
-        lrc = result.get('lrc', {}).get('lyric', '')
-        return lrc
+        return {
+            'lrc': (result.get('lrc') or {}).get('lyric', ''),
+            'translation': (result.get('tlyric') or {}).get('lyric', ''),
+            'romanization': (result.get('romalrc') or {}).get('lyric', ''),
+        }
 
     return await loop.run_in_executor(None, _get)
+
+
+async def get_lyric_netease(track_id: str) -> str:
+    """Backward-compatible original LRC-only helper."""
+    return (await get_lyric_netease_bundle(track_id)).get('lrc', '')
 
 
 # ── QQ Music ────────────────────────────────────────────────────────

@@ -82,6 +82,29 @@ def _parse_timed_lyrics(lyric: str) -> list[tuple[float, str]]:
     return sorted(timed, key=lambda item: item[0])
 
 
+def _merge_romanized_lyrics(
+    original: str, romanization: str
+) -> list[tuple[float, str]]:
+    """Pair each original LRC line with its timestamp-matched romanization."""
+    primary = _parse_timed_lyrics(original)
+    romanized = _parse_timed_lyrics(romanization)
+    if not romanized:
+        return primary
+
+    # NetEase normally uses identical timestamps for lrc/romalrc, but some
+    # tracks differ by a few centiseconds.  Match within 350 ms and keep the
+    # pair as one logical line so pagination can never split it in half.
+    merged: list[tuple[float, str]] = []
+    for timestamp, text in primary:
+        nearest = min(romanized, key=lambda item: abs(item[0] - timestamp))
+        roma = nearest[1].strip() if abs(nearest[0] - timestamp) <= 0.35 else ""
+        if roma and roma.casefold() != text.strip().casefold():
+            merged.append((timestamp, f"{text}\n*{escape_markdown(roma)}*"))
+        else:
+            merged.append((timestamp, text))
+    return merged
+
+
 def _clean_lyric_text(lyric: str) -> str:
     """Remove LRC control tags while preserving every actual lyric line."""
     lines: list[str] = []
@@ -976,8 +999,9 @@ class CommandParser:
             await self.ts.send_channel_message("当前曲目没有可用的网易云歌词。")
             return
         try:
-            from sources.netease import get_lyric_netease
-            lyric = await get_lyric_netease(track['track_id'])
+            from sources.netease import get_lyric_netease_bundle
+            lyric_bundle = await get_lyric_netease_bundle(track['track_id'])
+            lyric = lyric_bundle.get('lrc', '')
             if not lyric:
                 raise ValueError("空歌词")
 
@@ -988,7 +1012,13 @@ class CommandParser:
                 await self.ts.send_channel_message("曲目已切换，已取消发送上一首歌词。")
                 return
 
-            lyric_text = _clean_lyric_text(lyric)
+            timed = _merge_romanized_lyrics(
+                lyric, lyric_bundle.get('romanization', '')
+            )
+            lyric_text = (
+                "\n".join(text for _, text in timed)
+                if timed else _clean_lyric_text(lyric)
+            )
             if not lyric_text:
                 raise ValueError("空歌词")
 
@@ -1062,7 +1092,7 @@ class CommandParser:
     def _timed_lyric_pages(
         self, track: dict, timed_lines: list[tuple[float, str]]
     ) -> list[tuple[float, str]]:
-        """Paginate timed lyrics and keep the first timestamp of each page."""
+        """Paginate lyrics and calculate the pre-emptive page-turn timeline."""
         message_limit = max(
             256, min(900, int(os.getenv("TS_LYRIC_MESSAGE_BYTES", "900")))
         )
@@ -1099,18 +1129,42 @@ class CommandParser:
                 meta_lines=page_meta,
                 max_bytes=message_limit,
             )
+            if index == 1:
+                display_at = 0.0
+            else:
+                previous_last_line = groups[index - 2][-1][0]
+                next_page_first_line = group[0][0]
+                lead = max(
+                    0.2, float(os.getenv("AUTO_LYRIC_PAGE_LEAD_SECONDS", "1.5"))
+                )
+                estimated_last_line = max(
+                    0.5, float(os.getenv("AUTO_LYRIC_LAST_LINE_SECONDS", "3.0"))
+                )
+                # LRC timestamps mark line starts, not ends.  Estimate the end
+                # of the final line on the current page, while guaranteeing the
+                # next score is posted before its first lyric starts.
+                display_at = max(
+                    previous_last_line,
+                    min(
+                        previous_last_line + estimated_last_line,
+                        next_page_first_line - lead,
+                    ),
+                )
             for card in cards:
-                pages.append((group[0][0], card))
+                pages.append((display_at, card))
         return pages
 
     async def _run_auto_lyric(self, track: dict) -> None:
         try:
-            from sources.netease import get_lyric_netease
+            from sources.netease import get_lyric_netease_bundle
 
-            lyric = await get_lyric_netease(str(track['track_id']))
+            lyric_bundle = await get_lyric_netease_bundle(str(track['track_id']))
             if self.player.current_track() is not track or not self.auto_lyric_enabled:
                 return
-            timed = _parse_timed_lyrics(lyric or "")
+            timed = _merge_romanized_lyrics(
+                lyric_bundle.get('lrc', ''),
+                lyric_bundle.get('romanization', ''),
+            )
             if not timed:
                 log.info("No timed lyrics for auto display: %s", track.get('title', '?'))
                 return
