@@ -17,7 +17,7 @@ import random
 import subprocess
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 
 from audio.resolver import delete_track_file, re_resolve
 
@@ -32,10 +32,16 @@ MAX_TRACK_SECONDS = int(os.getenv("MAX_TRACK_SECONDS", "21600"))  # 6 hours
 FRESH_URL_SECONDS = 90
 AUDIO_DEVICE_RETRY_ATTEMPTS = max(1, int(os.getenv("AUDIO_DEVICE_RETRY_ATTEMPTS", "15")))
 AUDIO_DEVICE_RETRY_DELAY = max(0.2, float(os.getenv("AUDIO_DEVICE_RETRY_DELAY", "2")))
+PLAYBACK_RETRY_ATTEMPTS = max(1, int(os.getenv("PLAYBACK_RETRY_ATTEMPTS", "3")))
+PLAYBACK_RETRY_DELAY = max(0.2, float(os.getenv("PLAYBACK_RETRY_DELAY", "2")))
 
 
 class AudioDeviceUnavailable(RuntimeError):
     """The Windows output endpoint disappeared or was invalidated."""
+
+
+class MediaPlaybackError(RuntimeError):
+    """FFmpeg could not read or decode the selected media source."""
 
 if IS_WINDOWS:
     AUDIO_DEVICE = os.getenv("AUDIO_DEVICE", "CABLE Input (VB-Audio Virtual Cable)")
@@ -116,6 +122,14 @@ class AudioPlayer:
         self._position_started_at: float | None = None
         self._history_played_seconds = 0.0
         self.output_underflows = 0
+
+        # Optional orchestration hooks.  Keeping these outside the audio code
+        # lets features such as timed lyrics and infinite recommendation radio
+        # react to track boundaries without creating a second queue worker.
+        self.on_track_start: Callable[[dict], Awaitable[None]] | None = None
+        self.queue_refill_callback: (
+            Callable[[], Awaitable[Iterable[dict] | None]] | None
+        ) = None
 
     # ── Queue lifecycle ──────────────────────────────────────────
 
@@ -373,12 +387,46 @@ class AudioPlayer:
                     pass
             log.warning("History report failed for %s: %s", track.get('title', '?'), exc)
 
+    async def _notify_track_start(self, track: dict) -> None:
+        callback = self.on_track_start
+        if callback is None:
+            return
+        try:
+            await callback(track)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Track-start callback failed for %s: %s", track.get('title', '?'), exc)
+
+    async def _refill_queue(self) -> bool:
+        callback = self.queue_refill_callback
+        if callback is None:
+            return False
+        try:
+            items = list(await callback() or [])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Queue refill callback failed: %s", exc)
+            return False
+        if not items:
+            return False
+        self.queue.extend(items)
+        if self.shuffle_enabled and len(self.queue) > 1:
+            random.shuffle(self.queue)
+        log.info("Queue refilled with %d tracks", len(items))
+        return True
+
     # ── Single worker ────────────────────────────────────────────
 
     async def _play_loop(self) -> None:
         log.info("Play loop started, queue=%d", len(self.queue))
         try:
-            while self.queue and not self._stop_requested:
+            while not self._stop_requested:
+                if not self.queue:
+                    if await self._refill_queue():
+                        continue
+                    break
                 track = self.queue.pop(0)
                 self._current_track = track
                 self._skip_requested = False
@@ -386,6 +434,7 @@ class AudioPlayer:
                 start_at = 0.0
                 self._history_played_seconds = 0.0
                 log.info("Playing: %s (queue=%d left)", track.get("title", "?"), len(self.queue))
+                asyncio.create_task(self._notify_track_start(track))
 
                 try:
                     while not self._stop_requested and not self._skip_requested:
@@ -504,12 +553,35 @@ class AudioPlayer:
         return url
 
     async def _play_track(self, track: dict, start_at: float = 0.0) -> None:
-        source = await self._resolve_source(track)
-        log.info("Source ready: %s (start=%.1fs)", track.get("title", "?"), start_at)
-        if IS_WINDOWS:
-            await self._play_windows(source, track, start_at)
-        else:
-            await self._play_linux(source, track, start_at)
+        for attempt in range(1, PLAYBACK_RETRY_ATTEMPTS + 1):
+            source = await self._resolve_source(track)
+            log.info("Source ready: %s (start=%.1fs)", track.get("title", "?"), start_at)
+            try:
+                if IS_WINDOWS:
+                    await self._play_windows(source, track, start_at)
+                else:
+                    await self._play_linux(source, track, start_at)
+                return
+            except MediaPlaybackError:
+                is_remote = source.lower().startswith(("http://", "https://"))
+                if (
+                    not is_remote
+                    or self._stop_requested
+                    or self._skip_requested
+                    or attempt >= PLAYBACK_RETRY_ATTEMPTS
+                ):
+                    raise
+                # Signed CDN addresses and DNS targets can expire between queue
+                # time and playback. Force the platform lookup to issue a fresh
+                # URL instead of retrying the same dead address.
+                track.pop("url", None)
+                track.pop("_url_resolved_at", None)
+                log.warning(
+                    "Remote media failed (%d/%d), refreshing URL in %.1fs: %s",
+                    attempt, PLAYBACK_RETRY_ATTEMPTS, PLAYBACK_RETRY_DELAY,
+                    track.get("title", "?"),
+                )
+                await asyncio.sleep(PLAYBACK_RETRY_DELAY)
 
     def _ffmpeg_input_args(self, source: str, start_at: float) -> list[str]:
         args: list[str] = []
@@ -648,7 +720,16 @@ class AudioPlayer:
                                 )
 
             await asyncio.to_thread(_stream)
-            await asyncio.to_thread(proc.wait)
+            return_code = await asyncio.to_thread(proc.wait)
+            if (
+                return_code != 0
+                and not self._track_abort.is_set()
+                and not self._stop_requested
+                and not self._skip_requested
+                and not self._paused
+                and self._seek_target is None
+            ):
+                raise MediaPlaybackError(f"FFmpeg exited with code {return_code}")
         finally:
             self._close_active_segment()
             self._track_abort.set()
@@ -674,7 +755,16 @@ class AudioPlayer:
             self._current_process = proc
             self._position_base = start_at
             self._position_started_at = time.monotonic()
-            await asyncio.to_thread(proc.wait)
+            return_code = await asyncio.to_thread(proc.wait)
+            if (
+                return_code != 0
+                and not self._track_abort.is_set()
+                and not self._stop_requested
+                and not self._skip_requested
+                and not self._paused
+                and self._seek_target is None
+            ):
+                raise MediaPlaybackError(f"FFmpeg exited with code {return_code}")
         finally:
             self._close_active_segment()
             self._track_abort.set()

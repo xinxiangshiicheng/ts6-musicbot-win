@@ -156,9 +156,9 @@ async def check_vip_status(session: aiohttp.ClientSession) -> bool:
     if _sessdata_checked:
         return _vip_active
 
-    _sessdata_checked = True
     sessdata = _get_sessdata()
     if not sessdata:
+        _sessdata_checked = True
         log.info("Bilibili: 访客模式（未配置 BILI_SESSDATA）")
         _vip_active = False
         return False
@@ -172,6 +172,7 @@ async def check_vip_status(session: aiohttp.ClientSession) -> bool:
             data = await resp.json()
 
         if data.get('code') == 0:
+            _sessdata_checked = True
             info = data.get('data', {})
             uname = info.get('uname', '?')
             vip_type = info.get('vipType', 0)
@@ -183,12 +184,17 @@ async def check_vip_status(session: aiohttp.ClientSession) -> bool:
                 log.info("Bilibili: 已登录 (%s)，非大会员，使用普通音质", uname)
             return is_vip
         else:
+            _sessdata_checked = True
             log.warning("Bilibili: SESSDATA 无效 (code=%s)，使用访客模式",
                         data.get('code'))
             _vip_active = False
             return False
     except Exception as e:
-        log.warning("Bilibili: 验证 SESSDATA 失败: %s，使用访客模式", e)
+        # A DNS/network outage says nothing about cookie validity.  Leave the
+        # result retryable so the next Bilibili command can recover VIP quality
+        # without requiring another bot restart.
+        _sessdata_checked = False
+        log.warning("Bilibili: 验证 SESSDATA 暂时失败: %s，稍后自动重试", e)
         _vip_active = False
         return False
 

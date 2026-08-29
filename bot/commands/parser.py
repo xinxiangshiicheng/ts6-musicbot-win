@@ -32,11 +32,14 @@ Commands:
   !help                      显示帮助信息
 """
 
+import asyncio
+import json
 import logging
 import os
 import re
+from pathlib import Path
 from audio.player import AudioPlayer
-from audio.resolver import resolve, download_track
+from audio.resolver import CACHE_ROOT, resolve, download_track
 from ts6.markdown import escape_markdown, render_markdown_cards
 from ts6.webquery import WebQueryClient
 
@@ -57,6 +60,26 @@ _LRC_METADATA_RE = re.compile(
 _LRC_TIMESTAMP_RE = re.compile(
     r"^(?:\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\])+\s*"
 )
+_LRC_TIME_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+
+
+def _parse_timed_lyrics(lyric: str) -> list[tuple[float, str]]:
+    """Return sorted LRC lines while retaining their playback timestamps."""
+    timed: list[tuple[float, str]] = []
+    for raw_line in lyric.splitlines():
+        line = raw_line.strip()
+        if not line or _LRC_METADATA_RE.fullmatch(line):
+            continue
+        tags = _LRC_TIME_TAG_RE.findall(line)
+        text = _LRC_TIMESTAMP_RE.sub("", line).strip()
+        if not tags or not text:
+            continue
+        for minutes, seconds, fraction in tags:
+            frac_seconds = 0.0
+            if fraction:
+                frac_seconds = int(fraction) / (10 ** len(fraction))
+            timed.append((int(minutes) * 60 + int(seconds) + frac_seconds, text))
+    return sorted(timed, key=lambda item: item[0])
 
 
 def _clean_lyric_text(lyric: str) -> str:
@@ -128,6 +151,31 @@ class CommandParser:
         self.ts = ts_client
         self.listener = listener
         self.default_source = os.getenv("DEFAULT_MUSIC_SOURCE", "netease")
+        self._settings_path = Path(CACHE_ROOT) / "bot_settings.json"
+        settings = self._load_settings()
+        self.auto_lyric_enabled = bool(settings.get("auto_lyric", False))
+        self.infinite_daily_enabled = bool(settings.get("infinite_daily", False))
+        self._daily_tracks: list = []
+        self._daily_cycle = 0
+        self._auto_lyric_task: asyncio.Task | None = None
+        self.player.on_track_start = self._on_track_start
+        self.player.queue_refill_callback = self._refill_daily_queue
+
+    def _load_settings(self) -> dict:
+        try:
+            data = json.loads(self._settings_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_settings(self) -> None:
+        self._settings_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._settings_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "auto_lyric": self.auto_lyric_enabled,
+            "infinite_daily": self.infinite_daily_enabled,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self._settings_path)
 
     async def handle(self, sender: str, message: str) -> None:
         msg = message.strip()
@@ -188,6 +236,8 @@ class CommandParser:
             "!back": self._cmd_back,
             "!rewind": self._cmd_back,
             "!lyric": self._cmd_lyric,
+            "!autolyric": self._cmd_auto_lyric,
+            "!自动歌词": self._cmd_auto_lyric,
             "!cache": self._cmd_cache,
             "!clearcache": self._cmd_clearcache,
             "!move": self._cmd_move,
@@ -335,6 +385,21 @@ class CommandParser:
             from sources.netease import get_daily_recommendations
 
             limit = max(1, min(100, int(os.getenv('NETEASE_DAILY_LIMIT', '30'))))
+            mode = args.strip().lower()
+            if mode in {'off', 'stop', '关闭', '停止'}:
+                self.infinite_daily_enabled = False
+                self._save_settings()
+                await self.ts.send_channel_message(
+                    ":stop_button: **无限日推已关闭**\n当前已经排队的歌曲会继续播放。"
+                )
+                return
+            if mode in {'status', '状态'}:
+                state = "开启" if self.infinite_daily_enabled else "关闭"
+                await self.ts.send_channel_message(
+                    f":repeat: **无限日推：{state}**\n已缓存 {len(self._daily_tracks)} 首日推。"
+                )
+                return
+
             name, tracks = await get_daily_recommendations(limit=limit)
             if not tracks:
                 await self.ts.send_channel_message("今日暂无网易云日推。")
@@ -342,7 +407,22 @@ class CommandParser:
             _playlist_cache[sender] = (name, tracks)
             _selection_context[sender] = ('playlist', tracks)
 
-            if args.strip().lower() == 'all':
+            if mode in {'loop', 'infinite', 'on', '循环', '无限'}:
+                self.infinite_daily_enabled = True
+                self._daily_tracks = [track for track in tracks if track.playable]
+                self._daily_cycle = 1
+                self._save_settings()
+                count = await self.player.enqueue_many(
+                    [self._music_track_dict(track) for track in self._daily_tracks]
+                )
+                await self.ts.send_channel_message(
+                    f":repeat: **无限日推已开启**\n"
+                    f"已加入今日推荐 **{count}** 首；播完会自动重新获取并续播。\n"
+                    "发送 `!daily off` 可关闭自动续杯。"
+                )
+                return
+
+            if mode == 'all':
                 await self._pick_all_playlist(sender)
                 return
 
@@ -361,6 +441,41 @@ class CommandParser:
             )
         except Exception as e:
             await self.ts.send_channel_message(f"日推获取失败: {e}")
+
+    async def _refill_daily_queue(self) -> list[dict]:
+        """Supply another daily-recommendation cycle when the queue runs dry."""
+        if not self.infinite_daily_enabled:
+            return []
+        try:
+            from sources.netease import get_daily_recommendations
+
+            limit = max(1, min(100, int(os.getenv('NETEASE_DAILY_LIMIT', '30'))))
+            _, tracks = await get_daily_recommendations(limit=limit)
+            playable = [track for track in tracks if track.playable]
+            if playable:
+                self._daily_tracks = playable
+        except Exception as exc:
+            log.warning("Could not refresh daily recommendations; using cached cycle: %s", exc)
+
+        if not self._daily_tracks:
+            await self.ts.send_channel_message(
+                ":warning: 无限日推暂时无法续播：没有可用的日推缓存。"
+            )
+            return []
+        self._daily_cycle += 1
+        await self.ts.send_channel_message(
+            f":repeat: **日推续杯 · 第 {self._daily_cycle} 轮**\n"
+            f"已重新载入 {len(self._daily_tracks)} 首推荐。"
+        )
+        return [self._music_track_dict(track) for track in self._daily_tracks]
+
+    async def restore_background_modes(self) -> None:
+        """Resume persisted infinite radio after a process restart."""
+        if not self.infinite_daily_enabled or self.player.queue or self.player.current_track():
+            return
+        tracks = await self._refill_daily_queue()
+        if tracks:
+            await self.player.enqueue_many(tracks)
 
     # ── Bilibili 直接播放 ─────────────────────────────────────────
 
@@ -852,6 +967,10 @@ class CommandParser:
     # ── 歌词 ──────────────────────────────────────────────────────
 
     async def _cmd_lyric(self, sender: str, args: str) -> None:
+        mode = args.strip().lower()
+        if mode.startswith("auto"):
+            await self._cmd_auto_lyric(sender, mode[4:].strip())
+            return
         track = self.player.current_track()
         if not track or track.get('source') != 'netease' or not track.get('track_id'):
             await self.ts.send_channel_message("当前曲目没有可用的网易云歌词。")
@@ -894,6 +1013,147 @@ class CommandParser:
         except Exception as e:
             await self.ts.send_channel_message(f"歌词获取失败: {e}")
 
+    async def _cmd_auto_lyric(self, sender: str, args: str) -> None:
+        mode = args.strip().lower()
+        if mode in {'', 'status', '状态'}:
+            state = "开启" if self.auto_lyric_enabled else "关闭"
+            await self.ts.send_channel_message(
+                f":musical_score: **自动歌词：{state}**\n"
+                "开启：`!lyric auto on` · 关闭：`!lyric auto off`"
+            )
+            return
+        if mode in {'on', '1', 'true', '开启', '开'}:
+            self.auto_lyric_enabled = True
+            self._save_settings()
+            track = self.player.current_track()
+            if track:
+                await self._on_track_start(track)
+            await self.ts.send_channel_message(
+                ":musical_score: **自动歌词已开启**\n"
+                "每首网易云歌曲先显示第 1 页，播放到下一页时自动翻页。"
+            )
+            return
+        if mode in {'off', '0', 'false', '关闭', '关'}:
+            self.auto_lyric_enabled = False
+            self._save_settings()
+            if self._auto_lyric_task and not self._auto_lyric_task.done():
+                self._auto_lyric_task.cancel()
+            self._auto_lyric_task = None
+            await self.ts.send_channel_message(":stop_button: **自动歌词已关闭**")
+            return
+        await self.ts.send_channel_message(
+            "用法: !lyric auto <on|off|status>"
+        )
+
+    async def _on_track_start(self, track: dict) -> None:
+        previous = self._auto_lyric_task
+        if previous and not previous.done():
+            previous.cancel()
+        self._auto_lyric_task = None
+        if (
+            self.auto_lyric_enabled
+            and track.get('source') == 'netease'
+            and track.get('track_id')
+        ):
+            self._auto_lyric_task = asyncio.create_task(
+                self._run_auto_lyric(track), name="musicbot-auto-lyric"
+            )
+
+    def _timed_lyric_pages(
+        self, track: dict, timed_lines: list[tuple[float, str]]
+    ) -> list[tuple[float, str]]:
+        """Paginate timed lyrics and keep the first timestamp of each page."""
+        message_limit = max(
+            256, min(900, int(os.getenv("TS_LYRIC_MESSAGE_BYTES", "900")))
+        )
+        title = escape_markdown(track.get("title") or "未知曲目")
+        artist = escape_markdown(track.get("uploader") or "未知歌手")
+        card_title = ":musical_score: 自动歌词"
+        meta = [f"**{title}**", f"*{artist}*"]
+        groups: list[list[tuple[float, str]]] = []
+        current: list[tuple[float, str]] = []
+
+        for timed_line in timed_lines:
+            candidate = current + [timed_line]
+            rendered = render_markdown_cards(
+                "\n".join(text for _, text in candidate),
+                title=card_title,
+                meta_lines=meta,
+                max_bytes=message_limit,
+            )
+            if current and len(rendered) > 1:
+                groups.append(current)
+                current = [timed_line]
+            else:
+                current = candidate
+        if current:
+            groups.append(current)
+
+        pages: list[tuple[float, str]] = []
+        total = len(groups)
+        for index, group in enumerate(groups, 1):
+            page_meta = [*meta, f"*自动翻页 · {index}/{total}*"] if total > 1 else meta
+            cards = render_markdown_cards(
+                "\n".join(text for _, text in group),
+                title=card_title,
+                meta_lines=page_meta,
+                max_bytes=message_limit,
+            )
+            for card in cards:
+                pages.append((group[0][0], card))
+        return pages
+
+    async def _run_auto_lyric(self, track: dict) -> None:
+        try:
+            from sources.netease import get_lyric_netease
+
+            lyric = await get_lyric_netease(str(track['track_id']))
+            if self.player.current_track() is not track or not self.auto_lyric_enabled:
+                return
+            timed = _parse_timed_lyrics(lyric or "")
+            if not timed:
+                log.info("No timed lyrics for auto display: %s", track.get('title', '?'))
+                return
+            pages = self._timed_lyric_pages(track, timed)
+            if not pages:
+                return
+
+            # Page one is the score currently on the stand; later pages turn at
+            # their first lyric timestamp.  Pauses naturally freeze position.
+            await self.ts.send_channel_message(pages[0][1])
+            next_index = 1
+            last_position = self.player.current_position()
+            while next_index < len(pages):
+                if self.player.current_track() is not track or not self.auto_lyric_enabled:
+                    return
+                position = self.player.current_position()
+
+                # Seeking backwards puts the matching page back on the stand.
+                if position + 2 < last_position:
+                    page_index = max(
+                        (i for i, (start, _) in enumerate(pages) if start <= position),
+                        default=0,
+                    )
+                    await self.ts.send_channel_message(pages[page_index][1])
+                    next_index = page_index + 1
+                else:
+                    due = [
+                        i for i in range(next_index, len(pages))
+                        if pages[i][0] <= position
+                    ]
+                    if due:
+                        # A large forward seek shows only the destination page,
+                        # not every page skipped along the way.
+                        page_index = due[-1]
+                        await self.ts.send_channel_message(pages[page_index][1])
+                        next_index = page_index + 1
+                last_position = position
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.warning("Automatic lyric failed for %s: %s", track.get('title', '?'), exc)
+
     # ── 播放控制 ──────────────────────────────────────────────────
 
     async def _cmd_skip(self, sender: str, _: str) -> None:
@@ -904,6 +1164,9 @@ class CommandParser:
             await self.ts.send_channel_message("当前没有可跳过的曲目。")
 
     async def _cmd_stop(self, sender: str, _: str) -> None:
+        if self.infinite_daily_enabled:
+            self.infinite_daily_enabled = False
+            self._save_settings()
         await self.player.stop()
         await self.ts.send_channel_message(f"{sender} 停止了播放。")
 
@@ -1252,7 +1515,7 @@ class CommandParser:
                 "| `!page <next/prev/N>` | 搜索结果翻页 |\n"
                 "| `!pick <序号/all>` | 选择结果或整单加入 |\n"
                 "| `!playlist <链接/ID>` | 网易云歌单 |\n"
-                "| `!daily [all]` | 网易云日推 |\n"
+                "| `!daily [all/loop/off/status]` | 网易云日推 / 无限续播 |\n"
                 "| `!local [关键词]` | 本地音乐 |"
             )
             cards = render_markdown_cards(body, title=":headphones: 播放与搜索")
@@ -1284,7 +1547,8 @@ class CommandParser:
             body = (
                 "| 指令 | 功能 |\n"
                 "| --- | --- |\n"
-                "| `!lyric` | 完整分页歌词 |\n"
+                "| `!lyric` | 手动显示完整分页歌词 |\n"
+                "| `!lyric auto <on/off/status>` | 随播放进度自动翻页 |\n"
                 "| `!cache` | 缓存统计 |\n"
                 "| `!cache clear bili/other/all` | 清理缓存 |\n"
                 "| `!vip` | 音源会员状态 |\n"

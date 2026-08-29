@@ -1,7 +1,7 @@
 import pytest
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
-from audio.player import AudioDeviceUnavailable, AudioPlayer
+from audio.player import AudioDeviceUnavailable, AudioPlayer, MediaPlaybackError
 
 TRACK = {"title": "Test Track", "url": "https://example.com/stream.m4a", "duration": 60}
 
@@ -98,6 +98,26 @@ async def test_play_loop_consumes_queue(player):
 
     assert player.queue == []
     assert player._playing is False
+
+
+@pytest.mark.asyncio
+async def test_play_loop_refills_queue_without_starting_second_worker(player):
+    played = []
+
+    async def fake_play_track(track, start_at=0):
+        played.append(track["title"])
+
+    player.queue = [{**TRACK, "title": "First cycle"}]
+    player.queue_refill_callback = AsyncMock(side_effect=[
+        [{**TRACK, "title": "Refilled cycle"}],
+        [],
+    ])
+    with patch.object(player, "_play_track", side_effect=fake_play_track):
+        await player._play_loop()
+
+    assert played == ["First cycle", "Refilled cycle"]
+    assert player.queue_refill_callback.await_count == 2
+    assert player._loop_task is None
 
 
 @pytest.mark.asyncio
@@ -314,6 +334,32 @@ async def test_windows_device_invalidation_retries_from_saved_position(player):
         await player._play_windows(TRACK["url"], TRACK)
 
     assert starts == [0.0, 17]
+
+
+@pytest.mark.asyncio
+async def test_remote_media_failure_refreshes_signed_url_before_retry(player):
+    track = {
+        **TRACK,
+        "source": "netease",
+        "source_id": "123",
+        "url": "https://old.example/audio.mp3",
+        "_url_resolved_at": 1,
+    }
+    sources = [
+        "https://old.example/audio.mp3",
+        "https://fresh.example/audio.mp3",
+    ]
+    play = AsyncMock(side_effect=[MediaPlaybackError("dns failed"), None])
+    with patch.object(player, "_resolve_source", AsyncMock(side_effect=sources)) as resolve, \
+         patch("audio.player.IS_WINDOWS", True), \
+         patch.object(player, "_play_windows", play), \
+         patch("audio.player.PLAYBACK_RETRY_DELAY", 0.001):
+        await player._play_track(track)
+
+    assert resolve.await_count == 2
+    assert play.await_count == 2
+    assert "url" not in track
+    assert "_url_resolved_at" not in track
 
 
 @pytest.mark.asyncio

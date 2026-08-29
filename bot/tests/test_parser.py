@@ -173,6 +173,47 @@ async def test_daily_recommendations_support_selection_and_all(setup):
 
 
 @pytest.mark.asyncio
+async def test_daily_loop_enables_persistent_refill_mode(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    tracks = [
+        TrackInfo(id="1", name="Daily One", artist="Artist", source="netease", duration=60),
+        TrackInfo(id="2", name="Daily Two", artist="Artist", source="netease", duration=90),
+    ]
+    with patch.object(parser, "_save_settings"), patch(
+        "sources.netease.get_daily_recommendations",
+        AsyncMock(return_value=("每日推荐", tracks)),
+    ):
+        await parser.handle("alice", "!daily loop")
+
+    assert parser.infinite_daily_enabled is True
+    assert parser._daily_tracks == tracks
+    player.enqueue_many.assert_awaited_once()
+    assert "无限日推已开启" in ts.send_channel_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_daily_refill_uses_cached_cycle_when_refresh_fails(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    track = TrackInfo(
+        id="1", name="Cached Daily", artist="Artist", source="netease", duration=60
+    )
+    parser.infinite_daily_enabled = True
+    parser._daily_tracks = [track]
+    with patch(
+        "sources.netease.get_daily_recommendations",
+        AsyncMock(side_effect=RuntimeError("temporary network error")),
+    ):
+        result = await parser._refill_daily_queue()
+
+    assert [item["title"] for item in result] == ["Cached Daily"]
+    assert "日推续杯" in ts.send_channel_message.await_args.args[0]
+
+
+@pytest.mark.asyncio
 async def test_skip_delegates(setup):
     parser, player, ts = setup
     await parser.handle("alice", "!skip")
@@ -469,3 +510,49 @@ async def test_lyric_discards_result_if_track_changes_during_fetch(setup):
     messages = [call.args[0] for call in ts.send_channel_message.await_args_list]
     assert messages == ["曲目已切换，已取消发送上一首歌词。"]
     assert all("不应发送的旧歌词" not in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_auto_lyric_sends_first_page_then_destination_page(setup):
+    parser, player, ts = setup
+    track = {
+        "title": "Timed Song",
+        "uploader": "Singer",
+        "source": "netease",
+        "track_id": "123456",
+    }
+    lyric = "\n".join(
+        f"[{index // 60:02d}:{index % 60:02d}.00]第{index:03d}行自动歌词内容"
+        for index in range(1, 121)
+    )
+    parser.auto_lyric_enabled = True
+    player.current_track.return_value = track
+    player.current_position.side_effect = [0, 200]
+
+    with patch(
+        "sources.netease.get_lyric_netease", AsyncMock(return_value=lyric)
+    ), patch("commands.parser.asyncio.sleep", AsyncMock()):
+        await parser._run_auto_lyric(track)
+
+    messages = [call.args[0] for call in ts.send_channel_message.await_args_list]
+    assert len(messages) == 2
+    assert all(message.startswith("> ### :musical_score: 自动歌词") for message in messages)
+    assert "第001行自动歌词内容" in messages[0]
+    assert "第120行自动歌词内容" in messages[-1]
+    assert all(len(message.encode("utf-8")) <= 900 for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_auto_lyric_toggle_is_persisted_and_starts_current_track(setup):
+    parser, player, ts = setup
+    track = {"source": "netease", "track_id": "1", "title": "Current"}
+    player.current_track.return_value = track
+    with patch.object(parser, "_save_settings") as save, patch.object(
+        parser, "_on_track_start", AsyncMock()
+    ) as start:
+        await parser.handle("alice", "!lyric auto on")
+
+    assert parser.auto_lyric_enabled is True
+    save.assert_called_once()
+    start.assert_awaited_once_with(track)
+    assert "自动歌词已开启" in ts.send_channel_message.await_args.args[0]

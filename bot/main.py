@@ -156,6 +156,11 @@ async def main():
         log.error("Could not restore maintenance queue: %s", exc)
 
     try:
+        await cmd_parser.restore_background_modes()
+    except Exception as exc:
+        log.error("Could not restore background playback modes: %s", exc)
+
+    try:
         await listener.start()
     except asyncio.CancelledError:
         log.info("Shutting down...")
