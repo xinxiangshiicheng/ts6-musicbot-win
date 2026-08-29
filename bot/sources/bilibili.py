@@ -14,11 +14,14 @@ VIP support:
 
 import asyncio
 import hashlib
+import html
 import logging
 import os
 import re
 import subprocess
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -48,6 +51,7 @@ _API_PLAYURL_WBI = 'https://api.bilibili.com/x/player/wbi/playurl'
 _API_PGC_SEASON = 'https://api.bilibili.com/pgc/view/web/season'
 _API_PGC_PLAYURL = 'https://api.bilibili.com/pgc/player/web/playurl'
 _API_PGC_MEDIA = 'https://api.bilibili.com/pgc/review/user'
+_API_SEARCH = 'https://api.bilibili.com/x/web-interface/wbi/search/type'
 
 _WBI_MIXIN_TABLE = (
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
@@ -72,6 +76,46 @@ _AUDIO_QUALITY = {
     30250: 'Dolby Audio',
     30252: 'Dolby Atmos',
 }
+
+
+@dataclass
+class BilibiliSearchResult:
+    bvid: str
+    aid: int
+    title: str
+    author: str
+    duration: int
+    play: int
+    pubdate: int
+    description: str = ''
+    pic: str = ''
+
+    @property
+    def webpage_url(self) -> str:
+        return f"https://www.bilibili.com/video/{self.bvid}"
+
+    @property
+    def published_date(self) -> str:
+        if not self.pubdate:
+            return '未知日期'
+        return datetime.fromtimestamp(self.pubdate).strftime('%Y-%m-%d')
+
+
+def _parse_bilibili_duration(value) -> int:
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    parts = str(value or '0').split(':')
+    try:
+        total = 0
+        for part in parts:
+            total = total * 60 + int(part)
+        return max(0, total)
+    except ValueError:
+        return 0
+
+
+def _plain_bilibili_text(value) -> str:
+    return html.unescape(re.sub(r'<[^>]+>', '', str(value or ''))).strip()
 
 
 def _get_sessdata() -> str | None:
@@ -201,6 +245,19 @@ async def report_bilibili_play(track: dict, played_seconds: int) -> bool:
         return False
 
 
+async def get_bilibili_history(limit: int = 30) -> list[dict]:
+    """Return the logged-in account's latest server-side viewing records."""
+    if not _get_sessdata():
+        raise ValueError("未配置 BILI_SESSDATA")
+    async with _build_session() as session:
+        data = await _api_get(
+            session,
+            'https://api.bilibili.com/x/web-interface/history/cursor',
+            {'ps': max(1, min(30, int(limit))), 'type': 'all'},
+        )
+    return data.get('list') or []
+
+
 def is_bilibili_input(text: str) -> bool:
     """Check if text is a supported Bilibili media ID or URL."""
     text = text.strip()
@@ -258,6 +315,49 @@ async def _sign_wbi(session: aiohttp.ClientSession, params: dict) -> dict:
     query = urlencode(signed)
     signed['w_rid'] = hashlib.md5(f'{query}{_wbi_key}'.encode()).hexdigest()
     return signed
+
+
+async def search_bilibili(query: str, page: int = 1,
+                           count: int = 5) -> list[BilibiliSearchResult]:
+    """Search Bilibili videos with the same WBI endpoint used by the web UI."""
+    query = query.strip()
+    if not query:
+        return []
+    page = max(1, int(page))
+    count = max(1, min(20, int(count)))
+    params = {
+        'search_type': 'video',
+        'keyword': query,
+        'page': page,
+        'page_size': count,
+        'order': 'totalrank',
+    }
+    async with _build_session() as session:
+        signed = await _sign_wbi(session, params)
+        data = await _api_get(session, _API_SEARCH, signed)
+
+    results = []
+    for item in data.get('result') or []:
+        bvid = str(item.get('bvid') or '')
+        if not bvid:
+            continue
+        raw_play = item.get('play') or 0
+        try:
+            play = int(raw_play)
+        except (TypeError, ValueError):
+            play = 0
+        results.append(BilibiliSearchResult(
+            bvid=bvid,
+            aid=int(item.get('aid') or 0),
+            title=_plain_bilibili_text(item.get('title')),
+            author=_plain_bilibili_text(item.get('author')) or '未知UP主',
+            duration=_parse_bilibili_duration(item.get('duration')),
+            play=play,
+            pubdate=int(item.get('pubdate') or 0),
+            description=_plain_bilibili_text(item.get('description')),
+            pic=str(item.get('pic') or ''),
+        ))
+    return results
 
 
 async def _expand_short_url(session: aiohttp.ClientSession, text: str) -> str:

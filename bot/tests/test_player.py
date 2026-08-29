@@ -314,3 +314,26 @@ async def test_windows_device_invalidation_retries_from_saved_position(player):
         await player._play_windows(TRACK["url"], TRACK)
 
     assert starts == [0.0, 17]
+
+
+@pytest.mark.asyncio
+async def test_history_report_includes_cached_track_metadata(player):
+    track = {
+        "title": "Cached NetEase Song",
+        "uploader": "Artist",
+        "source": "netease",
+        "track_id": "123",
+        "album_id": "456",
+        "duration": 200,
+        "local_path": "cache/song.mp3",
+    }
+    with patch("history_store.record_play", return_value=9) as record, \
+         patch("history_store.finish_report") as finish, \
+         patch("sources.netease.report_netease_play", AsyncMock(return_value=True)) as report:
+        await player._report_history(track, 75)
+
+    record.assert_called_once_with(track, 75)
+    report.assert_awaited_once_with(
+        "123", 75, "456", title="Cached NetEase Song", artist="Artist", duration=200
+    )
+    finish.assert_called_once_with(9, reported=True, verified=True)

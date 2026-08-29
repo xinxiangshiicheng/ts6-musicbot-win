@@ -325,6 +325,12 @@ class AudioPlayer:
         if played_seconds <= 0:
             return
         source = track.get('source')
+        play_id = 0
+        try:
+            from history_store import record_play
+            play_id = await asyncio.to_thread(record_play, track, played_seconds)
+        except Exception as exc:
+            log.warning("Could not journal playback history: %s", exc)
         try:
             if source == 'bilibili':
                 from sources.bilibili import report_bilibili_play
@@ -333,10 +339,22 @@ class AudioPlayer:
                 from sources.netease import report_netease_play
                 ok = await report_netease_play(
                     str(track['track_id']), played_seconds,
-                    str(track.get('playlist_id') or ''),
+                    str(
+                        track.get('playlist_id')
+                        or track.get('album_id')
+                        or track.get('track_id')
+                    ),
+                    title=str(track.get('title') or ''),
+                    artist=str(track.get('uploader') or ''),
+                    duration=int(track.get('duration') or 0),
                 )
             else:
                 return
+            if play_id:
+                from history_store import finish_report
+                await asyncio.to_thread(
+                    finish_report, play_id, reported=bool(ok), verified=bool(ok)
+                )
             log.info(
                 "%s history report %s (%ss): %s",
                 source,
@@ -345,6 +363,14 @@ class AudioPlayer:
                 track.get('title', '?'),
             )
         except Exception as exc:
+            if play_id:
+                try:
+                    from history_store import finish_report
+                    await asyncio.to_thread(
+                        finish_report, play_id, reported=False, error=str(exc)
+                    )
+                except Exception:
+                    pass
             log.warning("History report failed for %s: %s", track.get('title', '?'), exc)
 
     # ── Single worker ────────────────────────────────────────────

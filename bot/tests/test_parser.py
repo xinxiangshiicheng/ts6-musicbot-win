@@ -13,6 +13,7 @@ def setup():
     parser_module._local_search_results.clear()
     parser_module._playlist_cache.clear()
     parser_module._selection_context.clear()
+    parser_module._search_sessions.clear()
     player = MagicMock()
     player.enqueue = AsyncMock(return_value=1)
     player.skip = AsyncMock()
@@ -339,6 +340,61 @@ async def test_pick_uses_latest_selection_instead_of_stale_local_cache(setup):
     queued = player.enqueue.await_args.args[0]
     assert queued["title"] == "Fresh Result"
     assert queued["source_id"] == "123"
+
+
+@pytest.mark.asyncio
+async def test_search_pagination_keeps_query_and_source(setup):
+    from sources.netease import TrackInfo
+
+    parser, player, ts = setup
+    first = [TrackInfo(id="1", name="First", artist="A", source="netease")]
+    second = [TrackInfo(id="2", name="Second", artist="B", source="netease")]
+    search = AsyncMock(side_effect=[first, second])
+    with patch("sources.netease.search_music", search):
+        await parser.handle("alice", "!search 洛天依 netease")
+        await parser.handle("alice", "!page next")
+
+    assert search.await_args_list[0].kwargs == {"page": 1, "count": 8}
+    assert search.await_args_list[1].kwargs == {"page": 2, "count": 8}
+    assert parser_module._selection_context["alice"] == ("search", second)
+
+
+@pytest.mark.asyncio
+async def test_bilibili_search_result_can_be_picked(setup):
+    from sources.bilibili import BilibiliSearchResult
+
+    parser, player, ts = setup
+    result = BilibiliSearchResult(
+        bvid="BV1VJ8S6BEPn", aid=1, title="Bili Song", author="UP",
+        duration=180, play=12345, pubdate=1,
+    )
+    downloaded = {
+        "title": "Bili Song", "duration": 180, "source": "bilibili",
+        "_bvid": result.bvid, "_aid": 1, "_cid": 2,
+    }
+    with patch("sources.bilibili.search_bilibili", AsyncMock(return_value=[result])), \
+         patch(
+             "sources.bilibili.download_bilibili",
+             AsyncMock(return_value=(downloaded, "cache/bili.mp3")),
+         ):
+        await parser.handle("alice", "!search Bili Song bili")
+        await parser.handle("alice", "!pick 1")
+
+    queued = player.enqueue.await_args.args[0]
+    assert queued["_bvid"] == "BV1VJ8S6BEPn"
+    assert queued["local_path"] == "cache/bili.mp3"
+
+
+@pytest.mark.asyncio
+async def test_like_current_netease_track(setup):
+    parser, player, ts = setup
+    player.current_track.return_value = {
+        "source": "netease", "track_id": "123", "title": "Liked Song",
+    }
+    with patch("sources.netease.like_netease", AsyncMock(return_value=True)) as like:
+        await parser.handle("alice", "!like")
+    like.assert_awaited_once_with("123", like=True)
+    assert "已收藏" in ts.send_channel_message.await_args.args[0]
 
 
 @pytest.mark.asyncio

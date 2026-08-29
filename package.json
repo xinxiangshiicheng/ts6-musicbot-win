@@ -1,0 +1,9 @@
+{
+  "name": "ts6-musicbot-platform-helpers",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned platform protocol helpers for the TS6 music bot",
+  "dependencies": {
+    "@neteasecloudmusicapienhanced/api": "4.40.1"
+  }
+}

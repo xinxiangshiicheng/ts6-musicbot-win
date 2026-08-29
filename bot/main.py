@@ -6,9 +6,11 @@ Supports: YouTube, Bilibili (BV/AV), Netease Cloud Music, QQ Music
 """
 
 import asyncio
+import json
 import logging
 import os
 import sys
+from pathlib import Path
 from dotenv import load_dotenv
 
 # Keep redirected Windows logs readable instead of using the active ANSI code
@@ -129,6 +131,29 @@ async def main():
         )
     except Exception as e:
         log.warning("Could not send startup message: %s", e)
+
+    # A maintenance restart can stage the in-memory queue here.  Consume the
+    # file only after every track has been accepted, so a failed startup never
+    # silently loses the user's pending music.
+    try:
+        from audio.resolver import CACHE_ROOT
+        restore_path = Path(CACHE_ROOT) / 'restart_queue.json'
+        if restore_path.is_file():
+            tracks = json.loads(restore_path.read_text(encoding='utf-8'))
+            if not isinstance(tracks, list) or not all(
+                isinstance(track, dict) and track.get('title') for track in tracks
+            ):
+                raise ValueError('restart_queue.json 格式无效')
+            restored = await player.enqueue_many(tracks)
+            if restored != len(tracks):
+                raise ValueError(f'只恢复了 {restored}/{len(tracks)} 首')
+            restore_path.unlink()
+            log.info("Restored %d queued tracks after maintenance", restored)
+            await ts_client.send_channel_message(
+                f":repeat: 维护重启完成，已恢复 **{restored}** 首待播歌曲。"
+            )
+    except Exception as exc:
+        log.error("Could not restore maintenance queue: %s", exc)
 
     try:
         await listener.start()

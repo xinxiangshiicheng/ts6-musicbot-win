@@ -20,7 +20,9 @@ import logging
 import os
 import random
 import re
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
@@ -40,6 +42,7 @@ class TrackInfo:
     source: str  # 'netease' or 'tencent'
     url_id: str = ""  # ID used for URL fetching (may differ from id)
     album: str = ""
+    album_id: str = ""
     duration: int = 0  # seconds
     pic_url: str = ""
     requires_vip: bool = False
@@ -177,6 +180,7 @@ async def search_netease(query: str, page: int = 1, count: int = 10) -> list[Tra
             source='netease',
             url_id=str(s['id']),
             album=album_name,
+            album_id=str(s.get('album', {}).get('id') or ''),
             duration=duration_ms // 1000,
             requires_vip=s.get('fee') in (1, 4),
             playable=not bool(s.get('noCopyrightRcmd')),
@@ -344,6 +348,7 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
             source='netease',
             url_id=str(s['id']),
             album=album_name,
+            album_id=str(s.get('al', {}).get('id') or ''),
             duration=duration_ms // 1000,
             requires_vip=s.get('fee') in (1, 4),
             playable=not bool(s.get('noCopyrightRcmd')),
@@ -375,9 +380,38 @@ async def get_daily_recommendations(limit: int = 30) -> tuple[str, list[TrackInf
     return "每日推荐", tracks
 
 
-async def report_netease_play(track_id: str, played_seconds: int,
-                              source_id: str = "") -> bool:
-    """Scrobble a real play to NetEase without affecting playback on failure."""
+async def _report_netease_ncbl(payload: dict) -> bool:
+    """Upload desktop-client PLV/PLD records through the bundled Node helper."""
+    helper = Path(__file__).resolve().parents[2] / 'scripts' / 'netease_scrobble.js'
+    if not helper.is_file():
+        return False
+    process = await asyncio.create_subprocess_exec(
+        'node', str(helper),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(
+        process.communicate(json.dumps(payload, ensure_ascii=False).encode('utf-8')),
+        timeout=20,
+    )
+    if process.returncode != 0:
+        log.warning(
+            "NetEase NCBL helper failed: %s",
+            stderr.decode('utf-8', errors='replace')[:300],
+        )
+        return False
+    try:
+        result = json.loads(stdout.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        log.warning("NetEase NCBL helper returned invalid output")
+        return False
+    return result.get('code') == 200
+
+
+async def _report_netease_legacy(track_id: str, played_seconds: int,
+                                 source_id: str = "") -> bool:
+    """Fallback for installations where the desktop log helper is unavailable."""
     if not _get_music_u() or played_seconds <= 0:
         return False
 
@@ -386,32 +420,163 @@ async def report_netease_play(track_id: str, played_seconds: int,
         from pyncm.apis import WeapiCryptoRequest
 
         @WeapiCryptoRequest
-        def _weblog():
-            payload = [{
-                'action': 'play',
-                'json': {
-                    'download': 0,
-                    'end': 'playend',
-                    'id': int(track_id),
-                    'sourceId': source_id,
-                    'time': int(played_seconds),
-                    'type': 'song',
-                    'wifi': 0,
-                },
-            }]
-            return '/weapi/feedback/weblog', {'logs': json.dumps(payload)}
+        def _weblog(log_entry):
+            return '/api/feedback/weblog', {
+                'logs': json.dumps([log_entry]),
+            }
 
-        return _weblog()
+        common = {
+            'id': int(track_id),
+            'type': 'song',
+            'mainsite': '1',
+            'mainsiteWeb': '1',
+            'content': f'id={source_id}',
+        }
+        start_result = _weblog({'action': 'startplay', 'json': common})
+        play_result = _weblog({'action': 'play', 'json': {
+            'download': 0,
+            'end': 'playend',
+            'id': int(track_id),
+            'sourceId': source_id,
+            'time': int(played_seconds),
+            'type': 'song',
+            'wifi': 0,
+            'source': 'list',
+            'mainsite': '1',
+            'mainsiteWeb': '1',
+            'content': f'id={source_id}',
+        }})
+        return {'startplay': start_result, 'play': play_result}
 
     try:
         result = await asyncio.wait_for(asyncio.to_thread(_report), timeout=15)
-        ok = isinstance(result, dict) and result.get('code') == 200
+        ok = (
+            isinstance(result, dict)
+            and all(
+                isinstance(item, dict) and item.get('code') == 200
+                for item in result.values()
+            )
+        )
         if not ok:
             log.warning("NetEase history report rejected: %s", result)
         return ok
     except Exception as exc:
         log.warning("NetEase history report failed: %s", exc)
         return False
+
+
+async def report_netease_play(track_id: str, played_seconds: int,
+                              source_id: str = "", *, title: str = "",
+                              artist: str = "", duration: int = 0) -> bool:
+    """Report a real play with exact seconds, including cached playback.
+
+    The primary path uses the current desktop client's PLV/PLD record shape. The
+    older weblog endpoint remains a compatibility fallback.
+    """
+    music_u = _get_music_u()
+    if not music_u or played_seconds <= 0:
+        return False
+    payload = {
+        'id': str(track_id),
+        'time': int(played_seconds),
+        'total': max(int(duration or 0), int(played_seconds)),
+        'sourceid': str(source_id or track_id),
+        'source': 'list',
+        'name': title,
+        'artist': artist,
+        'cookie': f'MUSIC_U={music_u}',
+    }
+    ncbl_ok = False
+    try:
+        ncbl_ok = await _report_netease_ncbl(payload)
+    except Exception as exc:
+        log.warning("NetEase NCBL history report failed: %s", exc)
+    legacy_ok = await _report_netease_legacy(track_id, played_seconds, source_id)
+    return ncbl_ok or legacy_ok
+
+
+async def get_netease_recent(limit: int = 100) -> list[dict]:
+    """Query the logged-in account's server-side recent song list."""
+    if not _get_music_u():
+        raise ValueError("未配置 NETEASE_MUSIC_U")
+
+    def _get():
+        _init_netease_session()
+        from pyncm.apis import WeapiCryptoRequest
+
+        @WeapiCryptoRequest
+        def _recent():
+            return '/api/play-record/song/list', {'limit': max(1, min(limit, 500))}
+
+        return _recent()
+
+    result = await asyncio.wait_for(asyncio.to_thread(_get), timeout=20)
+    if not isinstance(result, dict) or result.get('code') != 200:
+        raise ValueError(f"查询网易云最近播放失败: {result}")
+    data = result.get('data') or {}
+    return data.get('list') or []
+
+
+async def like_netease(track_id: str, like: bool = True) -> bool:
+    """Add/remove a song from the logged-in account's liked-song list."""
+    if not _get_music_u():
+        raise ValueError("未配置 NETEASE_MUSIC_U，无法收藏")
+    track_id = str(track_id).strip()
+    if not track_id.isdigit():
+        raise ValueError("无效的网易云歌曲 ID")
+
+    def _like():
+        _init_netease_session()
+        from pyncm import Crypto, apis
+        from pyncm.apis import WeapiCryptoRequest
+
+        session = apis.GetCurrentSession()
+        account = session.get(
+            'https://music.163.com/api/nuser/account/get', timeout=15
+        ).json()
+        uid = int((account.get('profile') or {}).get('userId') or 0)
+        if not uid:
+            raise ValueError("网易云登录状态无效")
+        cookies = {
+            'MUSIC_U': _get_music_u(),
+            'os': 'pc',
+            'appver': '3.1.35',
+            'versioncode': '205293',
+            'channel': 'netease',
+            'requestId': f'{int(time.time() * 1000)}_0233',
+        }
+        plain = {
+            'trackId': int(track_id),
+            'userid': uid,
+            'like': bool(like),
+            'header': cookies,
+        }
+        encrypted = Crypto.EapiCrypto('/api/song/like', json.dumps(plain))
+        response = session.post(
+            'https://interface.music.163.com/eapi/song/like',
+            headers={
+                **session.headers,
+                'User-Agent': 'Mozilla/5.0 NeteaseMusicDesktop/3.1.35',
+            },
+            cookies=cookies,
+            data=encrypted,
+            timeout=15,
+        ).json()
+        if response.get('code') != 200:
+            return response, False
+
+        @WeapiCryptoRequest
+        def _liked_ids():
+            return '/api/song/like/get', {'uid': uid}
+
+        ids = {str(item) for item in (_liked_ids().get('ids') or [])}
+        return response, (track_id in ids) == bool(like)
+
+    result = await asyncio.wait_for(asyncio.to_thread(_like), timeout=20)
+    response, verified = result
+    if not verified:
+        log.warning("NetEase like verification failed: %s", response)
+    return bool(verified)
 
 
 def _track_info_from_netease_song(song: dict) -> TrackInfo:
@@ -430,6 +595,7 @@ def _track_info_from_netease_song(song: dict) -> TrackInfo:
         source='netease',
         url_id=track_id,
         album=raw_album.get('name', ''),
+        album_id=str(raw_album.get('id') or ''),
         duration=duration_ms // 1000,
         requires_vip=song.get('fee') in (1, 4),
         playable=not bool(song.get('noCopyrightRcmd')),

@@ -5,11 +5,13 @@ Commands:
   !play <query|URL|BV号>     智能播放（自动识别来源、链接、歌单）
   !bili <BV号> [all|p2|p3]   播放B站视频，all=全部分P，p2=第2P
   !search <关键词> [source]  搜索网易云/QQ音乐
+  !page <页码|next|prev>    搜索结果翻页
   !pick <序号>               选择搜索结果
   !playlist <链接/ID>        解析网易云歌单
   !daily [all]              网易云每日推荐
   !local [关键词]            列出/搜索本地音乐
   !vip                       查看VIP登录状态
+  !like / !unlike            收藏/取消收藏网易云歌曲
   !skip                      跳过当前曲目
   !pause / !resume           暂停/恢复当前曲目
   !stop                      停止播放并清空队列
@@ -46,6 +48,7 @@ _search_results: dict = {}
 _local_search_results: dict = {}
 _playlist_cache: dict = {}  # {sender: (name, tracks)}
 _selection_context: dict = {}  # {sender: ('search'|'playlist'|'local', tracks)}
+_search_sessions: dict = {}  # {sender: {query, source, page, page_size}}
 _local_tracks: list | None = None
 
 _LRC_METADATA_RE = re.compile(
@@ -153,6 +156,9 @@ class CommandParser:
             "!play": self._cmd_play,
             "!bili": self._cmd_bili,
             "!search": self._cmd_search,
+            "!page": self._cmd_page,
+            "!next": self._cmd_page,
+            "!prev": self._cmd_prev,
             "!pick": self._cmd_pick,
             "!playlist": self._cmd_playlist,
             "!daily": self._cmd_daily,
@@ -160,6 +166,10 @@ class CommandParser:
             "!日推": self._cmd_daily,
             "!local": self._cmd_local,
             "!vip": self._cmd_vip,
+            "!like": self._cmd_like,
+            "!favorite": self._cmd_like,
+            "!收藏": self._cmd_like,
+            "!unlike": self._cmd_unlike,
             "!skip": self._cmd_skip,
             "!pause": self._cmd_pause,
             "!resume": self._cmd_resume,
@@ -543,44 +553,186 @@ class CommandParser:
 
         await self.ts.send_channel_message("VIP 状态:\n" + "\n".join(lines))
 
+    async def _set_netease_like(self, args: str, like: bool) -> None:
+        from sources.netease import (
+            get_netease_track,
+            like_netease,
+            resolve_netease_input,
+        )
+
+        track_id = ''
+        title = ''
+        raw = args.strip()
+        if raw:
+            if raw.isdigit():
+                track_id = raw
+            else:
+                ref = await resolve_netease_input(raw)
+                if ref and ref[0] == 'song' and ref[1]:
+                    track_id = ref[1]
+                else:
+                    raise ValueError("请提供网易云单曲链接或歌曲 ID")
+        else:
+            current = self.player.current_track()
+            if not current or current.get('source') != 'netease':
+                raise ValueError("当前没有正在播放的网易云歌曲")
+            track_id = str(current.get('track_id') or '')
+            title = str(current.get('title') or '')
+
+        if not title:
+            track = await get_netease_track(track_id)
+            title = track.name
+        ok = await like_netease(track_id, like=like)
+        if not ok:
+            raise ValueError("网易云接口未确认操作成功")
+        verb = "已收藏到「我喜欢的音乐」" if like else "已取消收藏"
+        await self.ts.send_channel_message(
+            f":heart: **{escape_markdown(title)}** · {verb}"
+        )
+
+    async def _cmd_like(self, sender: str, args: str) -> None:
+        try:
+            await self._set_netease_like(args, True)
+        except Exception as exc:
+            await self.ts.send_channel_message(f"收藏失败：{exc}")
+
+    async def _cmd_unlike(self, sender: str, args: str) -> None:
+        try:
+            await self._set_netease_like(args, False)
+        except Exception as exc:
+            await self.ts.send_channel_message(f"取消收藏失败：{exc}")
+
     # ── 搜索 ──────────────────────────────────────────────────────
 
     async def _cmd_search(self, sender: str, args: str) -> None:
         if not args:
             await self.ts.send_channel_message(
-                f"用法: !search <关键词> [source]\n"
-                f"source: netease / tencent (默认: {self.default_source})"
+                f"用法: `!search <关键词> [netease/tencent/bili] [页码]`\n"
+                "翻页：`!page next`、`!page prev`、`!page 3`"
             )
             return
 
-        parts = args.rsplit(maxsplit=1)
-        query = parts[0]
-        source = self.default_source
-        if len(parts) > 1 and parts[1].lower() in {'netease', 'tencent'}:
-            source = parts[1].lower()
-            query = parts[0]
+        nav = args.strip().lower()
+        if nav in {'next', 'prev', '上一页', '下一页'}:
+            await self._change_search_page(sender, nav)
+            return
 
-        await self.ts.send_channel_message(f"搜索 {source}: {query}...")
+        tokens = args.strip().split()
+        page = 1
+        if len(tokens) >= 2 and tokens[-1].isdigit():
+            page = max(1, int(tokens.pop()))
+        source = self.default_source.lower()
+        source_aliases = {
+            'netease': 'netease', '163': 'netease',
+            'tencent': 'tencent', 'qq': 'tencent',
+            'bili': 'bili', 'bilibili': 'bili', 'b站': 'bili',
+        }
+        if len(tokens) >= 2 and tokens[-1].lower() in source_aliases:
+            source = source_aliases[tokens.pop().lower()]
+        query = ' '.join(tokens).strip()
+        if not query:
+            await self.ts.send_channel_message("搜索关键词不能为空。")
+            return
+
+        page_size = 5 if source == 'bili' else 8
+        _search_sessions[sender] = {
+            'query': query, 'source': source, 'page': page, 'page_size': page_size,
+        }
+        await self._show_search_page(sender)
+
+    async def _show_search_page(self, sender: str) -> None:
+        state = _search_sessions.get(sender)
+        if not state:
+            await self.ts.send_channel_message("没有可翻页的搜索，请先使用 `!search`。")
+            return
+        query = state['query']
+        source = state['source']
+        page = int(state['page'])
+        page_size = int(state['page_size'])
+        await self.ts.send_channel_message(
+            f":hourglass_flowing_sand: 正在搜索 **{escape_markdown(query)}** · 第 {page} 页…"
+        )
         try:
-            from sources.netease import search_music
-            tracks = await search_music(query, source, page=1, count=10)
+            if source == 'bili':
+                from sources.bilibili import search_bilibili
+                tracks = await search_bilibili(query, page=page, count=page_size)
+            else:
+                from sources.netease import search_music
+                tracks = await search_music(query, source, page=page, count=page_size)
             if not tracks:
-                await self.ts.send_channel_message("未找到结果。")
+                if page > 1:
+                    state['page'] = page - 1
+                await self.ts.send_channel_message("这一页没有结果，已保留上一页。")
                 return
             _search_results[sender] = tracks
-            _selection_context[sender] = ('search', tracks)
-            lines = []
-            for i, t in enumerate(tracks):
-                mins, secs = divmod(t.duration, 60)
-                badge = " [VIP]" if getattr(t, 'requires_vip', False) else ""
-                lines.append(f"{i+1}. {t.name} - {t.artist} ({mins}:{secs:02d}){badge}")
-            source_name = "网易云" if source == "netease" else "QQ音乐"
-            await self.ts.send_channel_message(
-                f"[{source_name}]\n" + "\n".join(lines) +
-                f"\n\n发送 !pick <序号> 播放"
-            )
+            kind = 'bili_search' if source == 'bili' else 'search'
+            _selection_context[sender] = (kind, tracks)
+
+            if source == 'bili':
+                lines = []
+                for i, item in enumerate(tracks, 1):
+                    mins, secs = divmod(item.duration, 60)
+                    play = (
+                        f"{item.play / 10000:.1f}万" if item.play >= 10000
+                        else str(item.play)
+                    )
+                    desc = escape_markdown(item.description[:72])
+                    lines.extend([
+                        f"**{i}. [{escape_markdown(item.title)}]({item.webpage_url})**",
+                        f"UP：{escape_markdown(item.author)} · :arrow_forward: {play} · "
+                        f"{mins}:{secs:02d} · {item.published_date}",
+                        f"*{desc}*" if desc else "",
+                        "---",
+                    ])
+                body = "\n".join(line for line in lines[:-1] if line)
+                cards = render_markdown_cards(
+                    body + f"\n\n`!pick <序号>` 播放 · `!page next` 下一页",
+                    title=f":tv: Bilibili 搜索 · 第 {page} 页",
+                )
+                for card in cards:
+                    await self.ts.send_channel_message(card)
+            else:
+                lines = []
+                for i, track in enumerate(tracks, 1):
+                    mins, secs = divmod(track.duration, 60)
+                    badge = " · ==VIP==" if getattr(track, 'requires_vip', False) else ""
+                    lines.append(
+                        f"{i}. **{escape_markdown(track.name)}** — "
+                        f"{escape_markdown(track.artist)} · {mins}:{secs:02d}{badge}"
+                    )
+                source_name = "网易云" if source == "netease" else "QQ音乐"
+                body = "\n".join(lines) + (
+                    "\n\n`!pick <序号>` 播放 · `!page prev/next` 翻页"
+                )
+                for card in render_markdown_cards(
+                    body, title=f":mag: {source_name} · 第 {page} 页"
+                ):
+                    await self.ts.send_channel_message(card)
         except Exception as e:
             await self.ts.send_channel_message(f"搜索失败: {e}")
+
+    async def _change_search_page(self, sender: str, value: str) -> None:
+        state = _search_sessions.get(sender)
+        if not state:
+            await self.ts.send_channel_message("没有可翻页的搜索，请先使用 `!search`。")
+            return
+        value = value.strip().lower()
+        if value in {'prev', '上一页'}:
+            state['page'] = max(1, int(state['page']) - 1)
+        elif value in {'next', '下一页', ''}:
+            state['page'] = int(state['page']) + 1
+        elif value.isdigit() and int(value) >= 1:
+            state['page'] = int(value)
+        else:
+            await self.ts.send_channel_message("用法：`!page next` / `!page prev` / `!page 3`")
+            return
+        await self._show_search_page(sender)
+
+    async def _cmd_page(self, sender: str, args: str) -> None:
+        await self._change_search_page(sender, args or 'next')
+
+    async def _cmd_prev(self, sender: str, args: str) -> None:
+        await self._change_search_page(sender, 'prev')
 
     # ── 选择结果 ──────────────────────────────────────────────────
 
@@ -612,6 +764,21 @@ class CommandParser:
                 pos = await self.player.enqueue(track_dict)
                 await self.ts.send_channel_message(
                     f"[{pos}] {track.title} ({mins}:{secs:02d}) - 本地 - {sender}"
+                )
+            elif kind == 'bili_search':
+                from sources.bilibili import download_bilibili
+                await self.ts.send_channel_message(
+                    f":hourglass_flowing_sand: 正在获取 **{escape_markdown(track.title)}**…"
+                )
+                track_dict, local_path = await download_bilibili(
+                    track.webpage_url, self._make_progress_cb()
+                )
+                track_dict['local_path'] = local_path
+                pos = await self.player.enqueue(track_dict)
+                mins, secs = divmod(int(track_dict['duration']), 60)
+                await self.ts.send_channel_message(
+                    f":white_check_mark: **[{pos}] {escape_markdown(track_dict['title'])}** "
+                    f"· {mins}:{secs:02d} · Bilibili · {escape_markdown(sender)}"
                 )
             else:
                 await self._enqueue_music_track(track, sender)
@@ -653,6 +820,7 @@ class CommandParser:
             'source': track.source,
             'source_id': str(source_id),
             'track_id': str(track.id),
+            'album_id': str(getattr(track, 'album_id', '') or ''),
             'requires_vip': bool(getattr(track, 'requires_vip', False)),
         }
         if url:
@@ -1080,7 +1248,8 @@ class CommandParser:
                 "| --- | --- |\n"
                 "| `!play <词/URL/BV/AV/SS/EP/MD/歌单>` | 智能识别播放 |\n"
                 "| `!bili <BV/AV/SS/EP/MD> [all/p2]` | B站视频、剧集与多P |\n"
-                "| `!search <词> [netease/tencent]` | 搜索音乐 |\n"
+                "| `!search <词> [netease/tencent/bili] [页]` | 搜索音乐/B站 |\n"
+                "| `!page <next/prev/N>` | 搜索结果翻页 |\n"
                 "| `!pick <序号/all>` | 选择结果或整单加入 |\n"
                 "| `!playlist <链接/ID>` | 网易云歌单 |\n"
                 "| `!daily [all]` | 网易云日推 |\n"
@@ -1119,6 +1288,7 @@ class CommandParser:
                 "| `!cache` | 缓存统计 |\n"
                 "| `!cache clear bili/other/all` | 清理缓存 |\n"
                 "| `!vip` | 音源会员状态 |\n"
+                "| `!like` / `!unlike` | 收藏/取消收藏当前网易云歌曲 |\n"
                 "| `!netstats` | 丢包与频道音频模式 |\n"
                 "| `!move <频道>` | 移动机器人 |"
             )
