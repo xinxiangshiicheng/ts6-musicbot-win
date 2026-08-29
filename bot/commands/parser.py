@@ -40,7 +40,11 @@ import re
 from pathlib import Path
 from audio.player import AudioPlayer
 from audio.resolver import CACHE_ROOT, resolve, download_track
-from ts6.markdown import escape_markdown, render_markdown_cards
+from ts6.markdown import (
+    escape_markdown,
+    render_markdown_block_cards,
+    render_markdown_cards,
+)
 from ts6.webquery import WebQueryClient
 
 log = logging.getLogger(__name__)
@@ -52,6 +56,7 @@ _local_search_results: dict = {}
 _playlist_cache: dict = {}  # {sender: (name, tracks)}
 _selection_context: dict = {}  # {sender: ('search'|'playlist'|'local', tracks)}
 _search_sessions: dict = {}  # {sender: {query, source, page, page_size}}
+_last_search_session: dict | None = None
 _local_tracks: list | None = None
 
 _LRC_METADATA_RE = re.compile(
@@ -92,12 +97,12 @@ def _merge_romanized_lyrics(
         return primary
 
     # NetEase normally uses identical timestamps for lrc/romalrc, but some
-    # tracks differ by a few centiseconds.  Match within 350 ms and keep the
+    # tracks differ by a few centiseconds.  Match within 120 ms and keep the
     # pair as one logical line so pagination can never split it in half.
     merged: list[tuple[float, str]] = []
     for timestamp, text in primary:
         nearest = min(romanized, key=lambda item: abs(item[0] - timestamp))
-        roma = nearest[1].strip() if abs(nearest[0] - timestamp) <= 0.35 else ""
+        roma = nearest[1].strip() if abs(nearest[0] - timestamp) <= 0.12 else ""
         if roma and roma.casefold() != text.strip().casefold():
             merged.append((timestamp, f"{text}\n*{escape_markdown(roma)}*"))
         else:
@@ -368,7 +373,7 @@ class CommandParser:
             await self.ts.send_channel_message("无法解析歌单ID。")
             return
 
-        limit = max(1, min(500, int(os.getenv("NETEASE_PLAYLIST_LIMIT", "200"))))
+        limit = max(1, min(5000, int(os.getenv("NETEASE_PLAYLIST_LIMIT", "1000"))))
         name, tracks = await get_playlist_tracks(playlist_id, limit=limit)
         if not tracks:
             await self.ts.send_channel_message(f"歌单 \"{name}\" 为空。")
@@ -743,6 +748,7 @@ class CommandParser:
     # ── 搜索 ──────────────────────────────────────────────────────
 
     async def _cmd_search(self, sender: str, args: str) -> None:
+        global _last_search_session
         if not args:
             await self.ts.send_channel_message(
                 f"用法: `!search <关键词> [netease/tencent/bili] [页码]`\n"
@@ -772,14 +778,16 @@ class CommandParser:
             await self.ts.send_channel_message("搜索关键词不能为空。")
             return
 
-        page_size = 5 if source == 'bili' else 8
-        _search_sessions[sender] = {
+        page_size = 10
+        state = {
             'query': query, 'source': source, 'page': page, 'page_size': page_size,
         }
+        _search_sessions[sender.casefold()] = state
+        _last_search_session = state
         await self._show_search_page(sender)
 
     async def _show_search_page(self, sender: str) -> None:
-        state = _search_sessions.get(sender)
+        state = _search_sessions.get(sender.casefold())
         if not state:
             await self.ts.send_channel_message("没有可翻页的搜索，请先使用 `!search`。")
             return
@@ -850,7 +858,15 @@ class CommandParser:
             await self.ts.send_channel_message(f"搜索失败: {e}")
 
     async def _change_search_page(self, sender: str, value: str) -> None:
-        state = _search_sessions.get(sender)
+        global _last_search_session
+        key = sender.casefold()
+        state = _search_sessions.get(key)
+        if state is None and _last_search_session is not None:
+            # ServerQuery reconnects can occasionally alter the presented
+            # sender spelling. This is a single-channel bot, so falling back to
+            # the most recent search is safer than discarding pagination.
+            state = dict(_last_search_session)
+            _search_sessions[key] = state
         if not state:
             await self.ts.send_channel_message("没有可翻页的搜索，请先使用 `!search`。")
             return
@@ -1100,40 +1116,21 @@ class CommandParser:
         artist = escape_markdown(track.get("uploader") or "未知歌手")
         card_title = ":musical_score: 自动歌词"
         meta = [f"**{title}**", f"*{artist}*"]
-        groups: list[list[tuple[float, str]]] = []
-        current: list[tuple[float, str]] = []
-
-        for timed_line in timed_lines:
-            candidate = current + [timed_line]
-            rendered = render_markdown_cards(
-                "\n".join(text for _, text in candidate),
-                title=card_title,
-                meta_lines=meta,
-                max_bytes=message_limit,
-            )
-            if current and len(rendered) > 1:
-                groups.append(current)
-                current = [timed_line]
-            else:
-                current = candidate
-        if current:
-            groups.append(current)
-
+        blocks = [text.splitlines() or [""] for _, text in timed_lines]
+        rendered_pages = render_markdown_block_cards(
+            blocks,
+            title=card_title,
+            meta_lines=meta,
+            max_bytes=message_limit,
+        )
         pages: list[tuple[float, str]] = []
-        total = len(groups)
-        for index, group in enumerate(groups, 1):
-            page_meta = [*meta, f"*自动翻页 · {index}/{total}*"] if total > 1 else meta
-            cards = render_markdown_cards(
-                "\n".join(text for _, text in group),
-                title=card_title,
-                meta_lines=page_meta,
-                max_bytes=message_limit,
-            )
-            if index == 1:
+        previous_indices: list[int] | None = None
+        for index, (indices, card) in enumerate(rendered_pages):
+            if index == 0:
                 display_at = 0.0
             else:
-                previous_last_line = groups[index - 2][-1][0]
-                next_page_first_line = group[0][0]
+                previous_last_line = timed_lines[previous_indices[-1]][0]
+                next_page_first_line = timed_lines[indices[0]][0]
                 lead = max(
                     0.2, float(os.getenv("AUTO_LYRIC_PAGE_LEAD_SECONDS", "1.5"))
                 )
@@ -1150,8 +1147,8 @@ class CommandParser:
                         next_page_first_line - lead,
                     ),
                 )
-            for card in cards:
-                pages.append((display_at, card))
+            pages.append((display_at, card))
+            previous_indices = indices
         return pages
 
     async def _run_auto_lyric(self, track: dict) -> None:

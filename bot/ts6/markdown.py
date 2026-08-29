@@ -131,6 +131,74 @@ def render_markdown_cards(
     ]
 
 
+def render_markdown_block_cards(
+    blocks: list[list[str]],
+    *,
+    title: str = ":notes: MusicBot",
+    meta_lines: list[str] | None = None,
+    max_bytes: int | None = None,
+) -> list[tuple[list[int], str]]:
+    """Render globally-numbered cards while keeping logical blocks together.
+
+    The returned indices identify the source blocks placed on each card.  This
+    is useful for timed lyrics: an original line and its romanization remain a
+    unit, and the caller can derive page-turn timestamps from the exact same
+    pagination which produced the visible cards.
+    """
+    limit = max_bytes or message_byte_limit()
+    title = truncate_utf8(title.strip() or ":notes: MusicBot", 120)
+    metadata = [truncate_utf8(line, 220) for line in (meta_lines or [])]
+
+    def flatten(indices: list[int]) -> list[str]:
+        return [line for index in indices for line in (blocks[index] or [""])]
+
+    def fits(indices: list[int]) -> bool:
+        rendered = _render_card(title, flatten(indices), metadata, "999/999")
+        return len(rendered.encode("utf-8")) <= limit
+
+    pages: list[list[int]] = []
+    current: list[int] = []
+    for index in range(len(blocks)):
+        if fits(current + [index]):
+            current.append(index)
+            continue
+        if current:
+            pages.append(current)
+            current = []
+        if fits([index]):
+            current = [index]
+            continue
+
+        # A pathological single block is larger than a TS message.  Keep its
+        # source identity while truncating instead of silently splitting a
+        # lyric/romanization pair into different timed pages.
+        original = blocks[index] or [""]
+        overhead = len(_render_card(title, [], metadata, "999/999").encode("utf-8"))
+        budget = max(16, limit - overhead - 8)
+        blocks[index] = [truncate_utf8(" / ".join(original), budget)]
+        pages.append([index])
+
+    if current:
+        pages.append(current)
+    if not pages:
+        blocks[:] = [[""]]
+        pages = [[0]]
+
+    total = len(pages)
+    return [
+        (
+            indices,
+            _render_card(
+                title,
+                flatten(indices),
+                metadata,
+                f"{page}/{total}" if total > 1 else "",
+            ),
+        )
+        for page, indices in enumerate(pages, 1)
+    ]
+
+
 def _card_title(message: str) -> str:
     stripped = message.strip()
     lowered = stripped.lower()

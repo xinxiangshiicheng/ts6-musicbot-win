@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -8,6 +8,7 @@ from sources.netease import (
     _extract_song_id,
     classify_netease_input,
     classify_tencent_input,
+    get_playlist_tracks,
     get_netease_track,
     is_netease_playlist,
     is_netease_song,
@@ -109,3 +110,51 @@ def test_track_display_marks_vip():
         duration=61, requires_vip=True,
     )
     assert track.display() == "Song - Artist (1:01) [VIP]"
+
+
+@pytest.mark.asyncio
+async def test_large_playlist_fetches_metadata_missing_from_embedded_first_twenty():
+    embedded = [{
+        "id": index, "name": f"Song {index}", "ar": [{"name": "Artist"}],
+        "al": {"id": 1, "name": "Album"}, "dt": 60000,
+    } for index in range(1, 21)]
+    detail = {
+        "code": 200,
+        "playlist": {
+            "name": "Huge Playlist",
+            "tracks": embedded,
+            "trackIds": [{"id": index} for index in range(1, 251)],
+        },
+    }
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value=detail)
+    request_context = MagicMock()
+    request_context.__aenter__ = AsyncMock(return_value=response)
+    request_context.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.post.return_value = request_context
+    session_context = MagicMock()
+    session_context.__aenter__ = AsyncMock(return_value=session)
+    session_context.__aexit__ = AsyncMock(return_value=None)
+
+    def details(ids):
+        return {
+            "code": 200,
+            "songs": [{
+                "id": int(song_id), "name": f"Song {song_id}",
+                "ar": [{"name": "Artist"}],
+                "al": {"id": 1, "name": "Album"}, "dt": 60000,
+            } for song_id in ids],
+        }
+
+    with patch("sources.netease.aiohttp.ClientSession", return_value=session_context), \
+         patch("sources.netease._init_netease_session"), \
+         patch("pyncm.apis.track.GetTrackDetail", side_effect=details) as fetch:
+        name, tracks = await get_playlist_tracks("123", limit=500)
+
+    assert name == "Huge Playlist"
+    assert len(tracks) == 250
+    assert tracks[0].id == "1"
+    assert tracks[-1].id == "250"
+    assert fetch.call_count == 2  # 230 missing tracks, fetched as 200 + 30

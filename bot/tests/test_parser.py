@@ -14,6 +14,7 @@ def setup():
     parser_module._playlist_cache.clear()
     parser_module._selection_context.clear()
     parser_module._search_sessions.clear()
+    parser_module._last_search_session = None
     player = MagicMock()
     player.enqueue = AsyncMock(return_value=1)
     player.skip = AsyncMock()
@@ -395,8 +396,8 @@ async def test_search_pagination_keeps_query_and_source(setup):
         await parser.handle("alice", "!search 洛天依 netease")
         await parser.handle("alice", "!page next")
 
-    assert search.await_args_list[0].kwargs == {"page": 1, "count": 8}
-    assert search.await_args_list[1].kwargs == {"page": 2, "count": 8}
+    assert search.await_args_list[0].kwargs == {"page": 1, "count": 10}
+    assert search.await_args_list[1].kwargs == {"page": 2, "count": 10}
     assert parser_module._selection_context["alice"] == ("search", second)
 
 
@@ -424,6 +425,29 @@ async def test_bilibili_search_result_can_be_picked(setup):
     queued = player.enqueue.await_args.args[0]
     assert queued["_bvid"] == "BV1VJ8S6BEPn"
     assert queued["local_path"] == "cache/bili.mp3"
+
+
+@pytest.mark.asyncio
+async def test_bilibili_search_can_page_and_survive_sender_spelling_change(setup):
+    from sources.bilibili import BilibiliSearchResult
+
+    parser, player, ts = setup
+    first = [BilibiliSearchResult(
+        bvid="BV1VJ8S6BEPn", aid=1, title="Page One", author="UP",
+        duration=60, play=1, pubdate=1,
+    )]
+    second = [BilibiliSearchResult(
+        bvid="BV1Q541167Qg", aid=2, title="Page Two", author="UP",
+        duration=60, play=2, pubdate=2,
+    )]
+    search = AsyncMock(side_effect=[first, second])
+    with patch("sources.bilibili.search_bilibili", search):
+        await parser.handle("Alice", "!search test bili")
+        await parser.handle("Alice-Renamed", "!page next")
+
+    assert search.await_args_list[0].kwargs == {"page": 1, "count": 10}
+    assert search.await_args_list[1].kwargs == {"page": 2, "count": 10}
+    assert "Page Two" in ts.send_channel_message.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -608,3 +632,10 @@ def test_auto_lyric_page_turn_precedes_next_page_first_line(setup, monkeypatch):
     second_first_timestamp = float(second_first_index * 4)
     assert second_display_at < second_first_timestamp
     assert second_first_timestamp - second_display_at >= 1.5
+
+    labels = [
+        message.split('`')[1]
+        for _, message in pages
+        if '`' in message.splitlines()[0]
+    ]
+    assert labels == [f"{index}/{len(pages)}" for index in range(1, len(pages) + 1)]

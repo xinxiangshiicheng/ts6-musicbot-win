@@ -335,6 +335,40 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
     playlist = result.get('playlist', {})
     name = playlist.get('name', 'Unknown')
     raw_tracks = playlist.get('tracks', [])
+    track_ids = [
+        str(item.get('id')) for item in (playlist.get('trackIds') or [])
+        if item.get('id') is not None
+    ][:max(1, limit)]
+
+    # Large playlists often embed only the first 20 track objects even though
+    # ``trackIds`` contains the complete list. Fetch missing metadata in
+    # bounded batches and then restore the playlist's original ordering.
+    embedded = {str(song.get('id')): song for song in raw_tracks if song.get('id')}
+    missing = [track_id for track_id in track_ids if track_id not in embedded]
+    if missing:
+        def _fetch_missing() -> list[dict]:
+            _init_netease_session()
+            from pyncm.apis.track import GetTrackDetail
+
+            fetched: list[dict] = []
+            for offset in range(0, len(missing), 200):
+                response = GetTrackDetail(missing[offset:offset + 200])
+                if not isinstance(response, dict) or response.get('code') != 200:
+                    code = response.get('code') if isinstance(response, dict) else '?'
+                    raise ValueError(
+                        f"补全歌单曲目失败 (code={code})"
+                    )
+                fetched.extend(response.get('songs') or [])
+            return fetched
+
+        for song in await asyncio.to_thread(_fetch_missing):
+            if song.get('id') is not None:
+                embedded[str(song['id'])] = song
+
+    if track_ids:
+        raw_tracks = [embedded[track_id] for track_id in track_ids if track_id in embedded]
+    else:
+        raw_tracks = raw_tracks[:limit]
 
     tracks = []
     for s in raw_tracks[:limit]:
@@ -704,8 +738,17 @@ async def get_lyric_netease_bundle(track_id: str) -> dict[str, str]:
 
     def _get():
         _init_netease_session()
-        from pyncm.apis.track import GetTrackLyrics
-        result = GetTrackLyrics(track_id)
+        from pyncm.apis import WeapiCryptoRequest
+
+        @WeapiCryptoRequest
+        def _lyrics():
+            # rv=-1 is required for romalrc; older wrappers only requested
+            # original and translated lyrics and therefore always hid it.
+            return '/weapi/song/lyric', {
+                'id': str(track_id), 'lv': -1, 'tv': -1, 'rv': -1,
+            }
+
+        result = _lyrics()
         return {
             'lrc': (result.get('lrc') or {}).get('lyric', ''),
             'translation': (result.get('tlyric') or {}).get('lyric', ''),
