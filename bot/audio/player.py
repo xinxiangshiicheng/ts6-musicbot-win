@@ -127,6 +127,9 @@ class AudioPlayer:
         # lets features such as timed lyrics and infinite recommendation radio
         # react to track boundaries without creating a second queue worker.
         self.on_track_start: Callable[[dict], Awaitable[None]] | None = None
+        self.on_track_error: (
+            Callable[[dict, Exception], Awaitable[None]] | None
+        ) = None
         self.queue_refill_callback: (
             Callable[[], Awaitable[Iterable[dict] | None]] | None
         ) = None
@@ -398,6 +401,20 @@ class AudioPlayer:
         except Exception as exc:
             log.warning("Track-start callback failed for %s: %s", track.get('title', '?'), exc)
 
+    async def _notify_track_error(self, track: dict, error: Exception) -> None:
+        callback = self.on_track_error
+        if callback is None:
+            return
+        try:
+            await callback(track, error)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "Track-error callback failed for %s: %s",
+                track.get('title', '?'), exc,
+            )
+
     async def _refill_queue(self) -> bool:
         callback = self.queue_refill_callback
         if callback is None:
@@ -435,6 +452,7 @@ class AudioPlayer:
                 self._history_played_seconds = 0.0
                 log.info("Playing: %s (queue=%d left)", track.get("title", "?"), len(self.queue))
                 asyncio.create_task(self._notify_track_start(track))
+                track_failed = False
 
                 try:
                     while not self._stop_requested and not self._skip_requested:
@@ -452,12 +470,18 @@ class AudioPlayer:
                             )
                         except asyncio.TimeoutError:
                             log.warning("Track timed out: %s", track.get("title", "?"))
+                            track_failed = True
+                            await self._notify_track_error(
+                                track, TimeoutError("播放超时")
+                            )
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
                             log.exception("Playback error for %s: %s", track.get("title", "?"), exc)
+                            track_failed = True
+                            await self._notify_track_error(track, exc)
 
-                        if self._stop_requested or self._skip_requested:
+                        if self._stop_requested or self._skip_requested or track_failed:
                             break
                         if self._paused:
                             if self._seek_target is not None:
@@ -694,30 +718,66 @@ class AudioPlayer:
             reader.start()
 
             def _stream() -> None:
-                with sd.OutputStream(
-                    device=device_id,
-                    samplerate=OUT_SAMPLE_RATE,
-                    channels=OUT_CHANNELS,
-                    dtype="int16",
-                    blocksize=CHUNK_FRAMES,
-                    latency="high",
-                ) as stream:
-                    while not self._track_abort.is_set():
+                device = sd.query_devices(device_id)
+                hostapi = sd.query_hostapis()[device["hostapi"]]["name"]
+                if "WDM-KS" in hostapi.upper():
+                    # PortAudio's WDM-KS backend does not support blocking
+                    # OutputStream.write(); use its callback interface instead.
+                    def callback(outdata, frames, time_info, status) -> None:
+                        if self._track_abort.is_set():
+                            raise sd.CallbackStop
+                        if status.output_underflow:
+                            self.output_underflows += 1
                         try:
-                            data = data_q.get(timeout=0.2)
+                            data = data_q.get_nowait()
                         except _queue.Empty:
+                            outdata.fill(0)
                             if read_done.is_set():
-                                break
-                            continue
+                                raise sd.CallbackStop
+                            return
                         audio = np.frombuffer(data, dtype=np.int16)
-                        if audio.size:
-                            underflowed = stream.write(audio.reshape(-1, OUT_CHANNELS))
-                            if underflowed:
-                                self.output_underflows += 1
-                                log.warning(
-                                    "Local audio output underflow #%d",
-                                    self.output_underflows,
-                                )
+                        flat_output = outdata.reshape(-1)
+                        copied = min(audio.size, flat_output.size)
+                        flat_output[:copied] = audio[:copied]
+                        if copied < flat_output.size:
+                            flat_output[copied:] = 0
+
+                    with sd.OutputStream(
+                        device=device_id,
+                        samplerate=OUT_SAMPLE_RATE,
+                        channels=OUT_CHANNELS,
+                        dtype="int16",
+                        blocksize=CHUNK_FRAMES,
+                        latency="high",
+                        callback=callback,
+                    ) as stream:
+                        while stream.active and not self._track_abort.is_set():
+                            time.sleep(0.02)
+                else:
+                    with sd.OutputStream(
+                        device=device_id,
+                        samplerate=OUT_SAMPLE_RATE,
+                        channels=OUT_CHANNELS,
+                        dtype="int16",
+                        blocksize=CHUNK_FRAMES,
+                        latency="high",
+                    ) as stream:
+                        while not self._track_abort.is_set():
+                            try:
+                                data = data_q.get(timeout=0.2)
+                            except _queue.Empty:
+                                if read_done.is_set():
+                                    break
+                                continue
+                            audio = np.frombuffer(data, dtype=np.int16)
+                            if audio.size:
+                                underflowed = stream.write(audio.reshape(-1, OUT_CHANNELS))
+                                if underflowed:
+                                    self.output_underflows += 1
+                                    log.warning(
+                                        "Local audio output underflow #%d",
+                                        self.output_underflows,
+                                    )
 
             await asyncio.to_thread(_stream)
             return_code = await asyncio.to_thread(proc.wait)

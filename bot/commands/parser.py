@@ -187,6 +187,7 @@ class CommandParser:
         self._daily_cycle = 0
         self._auto_lyric_task: asyncio.Task | None = None
         self.player.on_track_start = self._on_track_start
+        self.player.on_track_error = self._on_track_error
         self.player.queue_refill_callback = self._refill_daily_queue
 
     def _load_settings(self) -> dict:
@@ -1104,6 +1105,15 @@ class CommandParser:
             self._auto_lyric_task = asyncio.create_task(
                 self._run_auto_lyric(track), name="musicbot-auto-lyric"
             )
+
+    async def _on_track_error(self, track: dict, error: Exception) -> None:
+        """Tell the channel a failed track was skipped without exposing URLs."""
+        title = escape_markdown(track.get("title") or "未知曲目")
+        artist = escape_markdown(track.get("uploader") or "未知歌手")
+        await self.ts.send_channel_message(
+            f":warning: **曲目已跳过**\n{title} - {artist}\n"
+            "音源无法获取或播放，继续播放队列。"
+        )
 
     def _timed_lyric_pages(
         self, track: dict, timed_lines: list[tuple[float, str]]
