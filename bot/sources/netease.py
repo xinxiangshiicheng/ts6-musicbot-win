@@ -170,12 +170,16 @@ async def search_netease(query: str, page: int = 1, count: int = 10) -> list[Tra
     songs = result.get('result', {}).get('songs', [])
     tracks = []
     for s in songs:
-        artists = '/'.join([a.get('name', '') for a in s.get('artists', [])])
-        album_name = s.get('album', {}).get('name', '')
+        artists = '/'.join(
+            str(a.get('name') or '') for a in (s.get('artists') or [])
+            if isinstance(a, dict) and a.get('name')
+        )
+        album = s.get('album') or {}
+        album_name = album.get('name') or ''
         duration_ms = s.get('duration', 0)
         tracks.append(TrackInfo(
             id=str(s['id']),
-            name=s.get('name', 'Unknown'),
+            name=s.get('name') or 'Unknown',
             artist=artists or 'Unknown',
             source='netease',
             url_id=str(s['id']),
@@ -332,9 +336,9 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
     if result.get('code') != 200:
         raise ValueError(f"获取歌单失败 (code={result.get('code')})")
 
-    playlist = result.get('playlist', {})
-    name = playlist.get('name', 'Unknown')
-    raw_tracks = playlist.get('tracks', [])
+    playlist = result.get('playlist') or {}
+    name = playlist.get('name') or 'Unknown'
+    raw_tracks = playlist.get('tracks') or []
     track_ids = [
         str(item.get('id')) for item in (playlist.get('trackIds') or [])
         if item.get('id') is not None
@@ -343,8 +347,14 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
     # Large playlists often embed only the first 20 track objects even though
     # ``trackIds`` contains the complete list. Fetch missing metadata in
     # bounded batches and then restore the playlist's original ordering.
-    embedded = {str(song.get('id')): song for song in raw_tracks if song.get('id')}
-    missing = [track_id for track_id in track_ids if track_id not in embedded]
+    embedded = {
+        str(song.get('id')): song for song in raw_tracks
+        if isinstance(song, dict) and song.get('id')
+    }
+    missing = [
+        track_id for track_id in track_ids
+        if track_id not in embedded or not embedded[track_id].get('name')
+    ]
     if missing:
         def _fetch_missing() -> list[dict]:
             _init_netease_session()
@@ -362,7 +372,7 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
             return fetched
 
         for song in await asyncio.to_thread(_fetch_missing):
-            if song.get('id') is not None:
+            if isinstance(song, dict) and song.get('id') is not None:
                 embedded[str(song['id'])] = song
 
     if track_ids:
@@ -372,12 +382,16 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100) -> tuple[str, 
 
     tracks = []
     for s in raw_tracks[:limit]:
-        artists = '/'.join([a.get('name', '') for a in s.get('ar', [])])
-        album_name = s.get('al', {}).get('name', '')
-        duration_ms = s.get('dt', 0)
+        artists = '/'.join(
+            str(a.get('name') or '') for a in (s.get('ar') or [])
+            if isinstance(a, dict) and a.get('name')
+        )
+        album = s.get('al') or {}
+        album_name = album.get('name') or ''
+        duration_ms = s.get('dt') or 0
         tracks.append(TrackInfo(
             id=str(s['id']),
-            name=s.get('name', 'Unknown'),
+            name=s.get('name') or 'Unknown',
             artist=artists or 'Unknown',
             source='netease',
             url_id=str(s['id']),
@@ -619,7 +633,10 @@ def _track_info_from_netease_song(song: dict) -> TrackInfo:
     if not track_id:
         raise ValueError('网易云单曲详情缺少歌曲 ID')
     raw_artists = song.get('ar') or song.get('artists') or []
-    artists = '/'.join(a.get('name', '') for a in raw_artists if a.get('name'))
+    artists = '/'.join(
+        str(a.get('name') or '') for a in raw_artists
+        if isinstance(a, dict) and a.get('name')
+    )
     raw_album = song.get('al') or song.get('album') or {}
     duration_ms = int(song.get('dt') or song.get('duration') or 0)
     return TrackInfo(
@@ -628,7 +645,7 @@ def _track_info_from_netease_song(song: dict) -> TrackInfo:
         artist=artists or 'Unknown',
         source='netease',
         url_id=track_id,
-        album=raw_album.get('name', ''),
+        album=raw_album.get('name') or '',
         album_id=str(raw_album.get('id') or ''),
         duration=duration_ms // 1000,
         requires_vip=song.get('fee') in (1, 4),

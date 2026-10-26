@@ -158,3 +158,93 @@ async def test_large_playlist_fetches_metadata_missing_from_embedded_first_twent
     assert tracks[0].id == "1"
     assert tracks[-1].id == "250"
     assert fetch.call_count == 2  # 230 missing tracks, fetched as 200 + 30
+
+
+@pytest.mark.asyncio
+async def test_playlist_handles_null_song_and_artist_names():
+    detail = {
+        "code": 200,
+        "playlist": {
+            "name": None,
+            "tracks": [{
+                "id": 123,
+                "name": None,
+                "ar": [{"name": None}, {"name": "歌手"}],
+                "al": {"name": None},
+                "dt": None,
+            }],
+            "trackIds": [],
+        },
+    }
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value=detail)
+    request_context = MagicMock()
+    request_context.__aenter__ = AsyncMock(return_value=response)
+    request_context.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.post.return_value = request_context
+    session_context = MagicMock()
+    session_context.__aenter__ = AsyncMock(return_value=session)
+    session_context.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("sources.netease.aiohttp.ClientSession", return_value=session_context):
+        name, tracks = await get_playlist_tracks("123")
+
+    assert name == "Unknown"
+    assert len(tracks) == 1
+    assert tracks[0].name == "Unknown"
+    assert tracks[0].artist == "歌手"
+    assert tracks[0].album == ""
+
+
+@pytest.mark.asyncio
+async def test_playlist_refetches_embedded_song_when_name_is_null():
+    detail = {
+        "code": 200,
+        "playlist": {
+            "name": "Playlist",
+            "tracks": [{
+                "id": 123,
+                "name": None,
+                "ar": [{"name": None}],
+                "al": {},
+                "dt": 60000,
+            }],
+            "trackIds": [{"id": 123}],
+        },
+    }
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value=detail)
+    request_context = MagicMock()
+    request_context.__aenter__ = AsyncMock(return_value=response)
+    request_context.__aexit__ = AsyncMock(return_value=None)
+    session = MagicMock()
+    session.post.return_value = request_context
+    session_context = MagicMock()
+    session_context.__aenter__ = AsyncMock(return_value=session)
+    session_context.__aexit__ = AsyncMock(return_value=None)
+
+    def fetch_missing(ids):
+        assert ids == ["123"]
+        return {
+            "code": 200,
+            "songs": [{
+                "id": 123,
+                "name": "补回的歌名",
+                "ar": [{"name": "歌手"}],
+                "al": {"id": 9, "name": "专辑"},
+                "dt": 123000,
+            }],
+        }
+
+    with patch("sources.netease.aiohttp.ClientSession", return_value=session_context), \
+         patch("sources.netease._init_netease_session"), \
+         patch("pyncm.apis.track.GetTrackDetail", side_effect=fetch_missing):
+        name, tracks = await get_playlist_tracks("123")
+
+    assert name == "Playlist"
+    assert len(tracks) == 1
+    assert tracks[0].name == "补回的歌名"
+    assert tracks[0].artist == "歌手"
