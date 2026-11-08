@@ -330,10 +330,12 @@ async def test_windows_device_invalidation_retries_from_saved_position(player):
     player._current_track = TRACK
     with patch.object(player, "_play_windows_once", side_effect=fake_once), \
          patch("audio.player._find_output_device", return_value=1), \
+         patch("audio.player._reset_output_backend") as reset, \
          patch("audio.player.AUDIO_DEVICE_RETRY_DELAY", 0.001):
         await player._play_windows(TRACK["url"], TRACK)
 
     assert starts == [0.0, 17]
+    reset.assert_called_once_with()
 
 
 @pytest.mark.asyncio

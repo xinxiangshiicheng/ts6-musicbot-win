@@ -160,11 +160,15 @@ async def main():
     except Exception as exc:
         log.error("Could not restore background playback modes: %s", exc)
 
+    from audio.session_recovery import watch_audio_session
+    audio_session_task = asyncio.create_task(watch_audio_session(ts_client))
     try:
         await listener.start()
     except asyncio.CancelledError:
         log.info("Shutting down...")
     finally:
+        audio_session_task.cancel()
+        await asyncio.gather(audio_session_task, return_exceptions=True)
         await player.stop()
         await ts_client.stop()
 

@@ -95,6 +95,15 @@ if IS_WINDOWS:
         except Exception as exc:
             log.error("Audio output device unavailable: %s", exc)
             return None
+
+    def _reset_output_backend():
+        """Discard PortAudio's stale WASAPI enumerator after stream cleanup."""
+        global _sd_output_device
+        import sounddevice as sd
+
+        _sd_output_device = None
+        sd._terminate()
+        sd._initialize()
 else:
     PULSE_SINK = os.getenv("PULSE_SINK", "musicbot_sink")
 
@@ -645,7 +654,7 @@ class AudioPlayer:
                 resume_at = self.current_position()
                 self._position_base = resume_at
                 self._position_started_at = None
-                _find_output_device(refresh=True)
+                await asyncio.to_thread(_reset_output_backend)
                 if attempt >= AUDIO_DEVICE_RETRY_ATTEMPTS:
                     raise AudioDeviceUnavailable(
                         f"音频设备连续 {attempt} 次无法恢复"
