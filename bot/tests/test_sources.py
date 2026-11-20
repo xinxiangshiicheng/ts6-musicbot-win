@@ -10,10 +10,52 @@ from sources.netease import (
     classify_tencent_input,
     get_playlist_tracks,
     get_netease_track,
+    get_netease_login_status,
+    get_url_netease,
     is_netease_playlist,
     is_netease_song,
 )
 from sources.bilibili import is_bilibili_input
+
+
+@pytest.mark.asyncio
+async def test_netease_login_status_is_not_cached(monkeypatch):
+    monkeypatch.setenv("NETEASE_MUSIC_U", "test-cookie")
+    http = MagicMock()
+    session = http.__aenter__.return_value
+    session.get = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(side_effect=[
+        {"code": 200, "profile": {"userId": 42, "vipType": 11}},
+        {"code": 200, "profile": None, "account": None},
+        {"code": 200, "profile": {"userId": 42, "vipType": 0}},
+    ])
+    with patch("sources.netease.aiohttp.ClientSession", return_value=http):
+        assert await get_netease_login_status() == "vip"
+        assert await get_netease_login_status() == "logged_out"
+        assert await get_netease_login_status() == "standard"
+    assert session.get.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "message"), [
+    ("logged_out", "登录已失效"),
+    ("vip", "账号已登录"),
+])
+async def test_netease_missing_url_explains_current_login(status, message):
+    http = MagicMock()
+    session = http.__aenter__.return_value
+    session.post = MagicMock()
+    response = session.post.return_value.__aenter__.return_value
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value={"data": [{"url": None}]})
+    with patch("sources.netease._init_netease_session"), \
+         patch("pyncm.apis.track.GetTrackAudio", return_value={"data": [{"url": None}]}), \
+         patch("sources.netease.aiohttp.ClientSession", return_value=http), \
+         patch("sources.netease.get_netease_login_status", AsyncMock(return_value=status)):
+        with pytest.raises(ValueError, match=message):
+            await get_url_netease("2065281614")
 
 
 @pytest.mark.parametrize("value", [

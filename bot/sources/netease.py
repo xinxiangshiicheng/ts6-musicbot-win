@@ -61,10 +61,6 @@ _NETEASE_HEADERS = {
     'Referer': 'https://music.163.com/',
 }
 
-_netease_vip_checked: bool = False
-_netease_vip_active: bool = False
-
-
 def _get_music_u() -> str | None:
     """Get MUSIC_U cookie from environment."""
     val = os.getenv('NETEASE_MUSIC_U', '').strip()
@@ -90,53 +86,37 @@ def _init_netease_session():
         log.warning("NetEase: failed to inject MUSIC_U: %s", e)
 
 
-async def check_netease_vip() -> bool:
-    """Check if MUSIC_U is valid and user has VIP.
-
-    Validates by testing if the cookie unlocks higher bitrate audio.
-    """
-    global _netease_vip_checked, _netease_vip_active
-    if _netease_vip_checked:
-        return _netease_vip_active
-
-    _netease_vip_checked = True
+async def get_netease_login_status() -> str:
+    """Check the current account, not the availability of a sample song."""
     music_u = _get_music_u()
     if not music_u:
-        log.info("NetEase: guest mode (no NETEASE_MUSIC_U configured)")
-        _netease_vip_active = False
-        return False
+        return "unconfigured"
 
-    try:
-        loop = asyncio.get_running_loop()
+    headers = {**_NETEASE_HEADERS, 'Cookie': f'MUSIC_U={music_u}'}
+    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
+        async with session.get(
+            'https://music.163.com/api/nuser/account/get', headers=headers
+        ) as resp:
+            resp.raise_for_status()
+            result = await resp.json(content_type=None)
+    if result.get('code') in (301, 401):
+        return "logged_out"
+    if result.get('code') != 200:
+        raise RuntimeError("网易云账号接口未返回有效状态")
+    profile = result.get('profile') or {}
+    account = result.get('account') or {}
+    if not (profile.get('userId') or account.get('id')):
+        return "logged_out"
+    vip_type = profile.get('vipType')
+    if vip_type is None:
+        vip_type = account.get('vipType')
+    if vip_type is None:
+        return "unknown_vip"
+    return "vip" if int(vip_type) > 0 else "standard"
 
-        def _check():
-            _init_netease_session()
-            from pyncm.apis.track import GetTrackAudio
-            # Test with a known track — check if we get higher than free quality
-            # Free: 128kbps, VIP: 192/320kbps, SVIP: lossless
-            result = GetTrackAudio('1901371647')  # known VIP track
-            data = result.get('data', [])
-            if data:
-                br = data[0].get('br', 0)
-                url = data[0].get('url', '')
-                if url and br > 128000:
-                    return True, f"{br//1000}kbps"
-                elif url:
-                    return False, f"{br//1000}kbps (cookie valid, not VIP)"
-            return False, "no data"
 
-        is_vip, info = await loop.run_in_executor(None, _check)
-
-        _netease_vip_active = is_vip
-        if is_vip:
-            log.info("NetEase: VIP confirmed (%s), FLAC/320kbps unlocked", info)
-        else:
-            log.info("NetEase: cookie valid but not VIP (%s), using standard quality", info)
-        return is_vip
-    except Exception as e:
-        log.warning("NetEase: MUSIC_U validation failed: %s, using guest mode", e)
-        _netease_vip_active = False
-        return False
+async def check_netease_vip() -> bool:
+    return await get_netease_login_status() == "vip"
 
 
 async def search_netease(query: str, page: int = 1, count: int = 10) -> list[TrackInfo]:
@@ -746,7 +726,17 @@ async def get_url_netease(track_id: str) -> str:
     except Exception as exc:
         log.warning("NetEase legacy URL lookup failed: %s", exc)
 
-    raise ValueError(f"无法获取网易云播放链接 (id={track_id})，可能需要 VIP、Cookie 更新或存在地区限制")
+    try:
+        login_status = await get_netease_login_status()
+    except Exception:
+        login_status = "unknown"
+    if login_status == "logged_out":
+        raise ValueError(f"网易云登录已失效，请更新 NETEASE_MUSIC_U 后重启机器人 (id={track_id})")
+    if login_status == "unconfigured":
+        raise ValueError(f"无法获取网易云播放链接，当前未配置登录 (id={track_id})")
+    if login_status in ("vip", "standard", "unknown_vip"):
+        raise ValueError(f"网易云账号已登录，但平台没有提供这首歌的播放链接，请在官方客户端确认单曲权限 (id={track_id})")
+    raise ValueError(f"无法获取网易云播放链接，暂时无法核验登录状态 (id={track_id})")
 
 
 async def get_lyric_netease_bundle(track_id: str) -> dict[str, str]:

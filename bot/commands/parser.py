@@ -683,17 +683,18 @@ class CommandParser:
             lines.append("Bilibili: 检查失败")
 
         try:
-            from sources.netease import check_netease_vip, _get_music_u
-            if _get_music_u():
-                is_vip = await check_netease_vip()
-                if is_vip:
-                    lines.append("网易云: VIP (FLAC/320kbps)")
-                else:
-                    lines.append("网易云: cookie有效，非VIP (128kbps)")
-            else:
-                lines.append("网易云: 未配置 (访客)")
-        except Exception as e:
-            lines.append(f"网易云: 检查失败 ({e})")
+            from sources.netease import get_netease_login_status
+            status = await get_netease_login_status()
+            labels = {
+                "vip": "VIP（单曲音质以平台返回为准）",
+                "standard": "已登录，非 VIP",
+                "unknown_vip": "已登录，会员状态未确认",
+                "logged_out": "登录已失效，请更新 Cookie",
+                "unconfigured": "未配置（访客）",
+            }
+            lines.append(f"网易云: {labels[status]}")
+        except Exception:
+            lines.append("网易云: 暂时无法核验登录状态")
 
         await self.ts.send_channel_message("VIP 状态:\n" + "\n".join(lines))
 
