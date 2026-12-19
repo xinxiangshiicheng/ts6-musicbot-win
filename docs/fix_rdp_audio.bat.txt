@@ -1,0 +1,26 @@
+@echo off
+echo ========================================
+echo   Fix RDP Audio on Disconnect
+echo ========================================
+echo.
+echo Requires Administrator access.
+echo.
+pause
+
+echo [1/3] RDP disconnect = disconnect (not logoff)...
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server" /v fResetSession /t REG_DWORD /d 0 /f
+
+echo [2/3] No timeout for disconnected sessions...
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v MaxDisconnectionTime /t REG_DWORD /d 0 /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v MaxIdleTime /t REG_DWORD /d 0 /f
+
+echo [3/3] Disable lock screen (lock kills audio)...
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v DisableLockWorkstation /t REG_DWORD /d 1 /f
+
+echo.
+echo [OK] Done! REBOOT the server now.
+echo.
+echo After reboot: connect RDP, start bot, close RDP window.
+echo Audio should stay alive with HDMI dummy plug.
+echo.
+pause

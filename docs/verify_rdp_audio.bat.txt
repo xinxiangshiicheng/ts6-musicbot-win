@@ -1,0 +1,25 @@
+@echo off
+echo ========================================
+echo   RDP Audio Settings Check
+echo ========================================
+echo.
+
+echo [1] fResetSession (should be 0):
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server" /v fResetSession 2>nul || echo   NOT SET
+echo.
+
+echo [2] MaxDisconnectionTime (should be 0):
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v MaxDisconnectionTime 2>nul || echo   NOT SET
+echo.
+
+echo [3] MaxIdleTime (should be 0):
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v MaxIdleTime 2>nul || echo   NOT SET
+echo.
+
+echo [4] DisableLockWorkstation (should be 1):
+reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v DisableLockWorkstation 2>nul || echo   NOT SET
+echo.
+
+echo ========================================
+echo.
+pause

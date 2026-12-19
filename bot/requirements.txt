@@ -1,0 +1,13 @@
+# TS6 Music Bot - Windows Edition
+# Python 3.10+ required
+
+# Core dependencies
+aiohttp>=3.9.0
+asyncssh>=2.14.0
+yt-dlp>=2024.1.0
+python-dotenv>=1.0.0
+numpy>=1.24.0
+sounddevice>=0.5.0
+
+# Netease Cloud Music API
+pyncm @ https://github.com/zixing131/pyncm/archive/50bb29fa30fb59e81f3e2b39040741b3e0302956.zip#sha256=4e91ee59545df7006efb127d31effb445bfb4d55547bdaa1b0b8c5c454a4c5bc
