@@ -1,5 +1,7 @@
 # Windows 运维说明
 
+使用 agent_tasks.ps1 部署的任务请按 [AGENTS.md](../AGENTS.md) 管理。此页任务表对应旧版手动安装方式。
+
 ## 首次验证
 
 1. 在项目根目录执行 `ffmpeg -version` 和 `.\.venv\Scripts\python.exe -m sounddevice`。确认输出设备列表里有 CABLE Input。TS 客户端麦克风选择 CABLE Output，并使用持续传输模式。

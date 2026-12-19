@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$RequireAdmin
+    [switch]$RequireAdmin,
+    [switch]$Managed
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,25 @@ if ($RequireAdmin -and -not $isAdmin) {
 
 $taskName = 'MusicBot_AudioKeepAlive'
 $worker = (Resolve-Path (Join-Path $PSScriptRoot 'keep_session_alive.ps1')).Path
+if ($Managed) {
+    if (-not $isAdmin) { throw 'Administrator required' }
+    $safeDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TS6MusicBotKeepAlive'
+    if (-not (Test-Path -LiteralPath $safeDir)) {
+        New-Item -ItemType Directory -Path $safeDir -ErrorAction Stop | Out-Null
+    }
+    if ((Get-Item -LiteralPath $safeDir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Unsafe worker directory'
+    }
+    $target = Join-Path $safeDir 'keep_session_alive.ps1'
+    if (Test-Path -LiteralPath $target) {
+        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $worker).Hash) {
+            throw 'Existing worker differs'
+        }
+    } else {
+        [IO.File]::Copy($worker, $target, $false)
+    }
+    $worker = $target
+}
 $escapedWorker = [Security.SecurityElement]::Escape($worker)
 $escapedUser = [Security.SecurityElement]::Escape($identity.Name)
 $taskUser = if ($isAdmin) { 'S-1-5-18' } else { $escapedUser }
@@ -72,7 +92,14 @@ $xml = $xmlTemplate.Replace('__WORKER__', $escapedWorker)
 $xml = $xml.Replace('__TASK_USER__', $taskUser)
 $xml = $xml.Replace('__LOGON_XML__', $logonXml)
 $xml = $xml.Replace('__RUN_LEVEL__', $runLevel)
-Register-ScheduledTask -TaskName $taskName -Xml $xml -Force | Out-Null
+if ($Managed) {
+    $marker = [System.Security.SecurityElement]::Escape('TS6 agent v1 ' + (Split-Path $PSScriptRoot -Parent))
+    $xml = $xml.Replace('Move the TeamSpeak music session to console after RDP disconnect so VB-CABLE stays active.', $marker)
+    $xml = $xml.Replace('-FromEvent</Arguments>', '-FromEvent -OwnerSid ' + $identity.User.Value + '</Arguments>')
+    Register-ScheduledTask -TaskName $taskName -Xml $xml -ErrorAction Stop | Out-Null
+} else {
+    Register-ScheduledTask -TaskName $taskName -Xml $xml -Force | Out-Null
+}
 
 $task = Get-ScheduledTask -TaskName $taskName
 $info = Get-ScheduledTaskInfo -TaskName $taskName

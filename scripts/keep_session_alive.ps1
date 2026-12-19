@@ -6,7 +6,8 @@
 [CmdletBinding()]
 param(
     [int]$SessionId = 0,
-    [switch]$FromEvent
+    [switch]$FromEvent,
+    [string]$OwnerSid
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,6 +97,12 @@ try {
 
         $sessionProcesses = Get-CimInstance Win32_Process |
             Where-Object { $_.SessionId -eq $SessionId }
+        if ($OwnerSid) {
+            $sessionProcesses = @($sessionProcesses | Where-Object {
+                $_.Name -in @('TeamSpeak.exe', 'python.exe') -and
+                (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $OwnerSid
+            })
+        }
         $hasTeamSpeak = $sessionProcesses.Name -contains 'TeamSpeak.exe'
         $hasMusicBot = $sessionProcesses |
             Where-Object {

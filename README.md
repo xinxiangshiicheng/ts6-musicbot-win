@@ -1,6 +1,17 @@
 # TS6 Music Bot - Windows 版
 
-一个运行在 Windows 上的 TeamSpeak 6 音乐机器人，支持播放来自多个平台的音乐。
+Windows 上的 TeamSpeak 6 音乐机器人，支持多平台点歌、虚拟音频输出和 RDP 断线保活。
+
+## 交给 AI 部署
+
+将仓库链接发给能操作目标 Windows 主机的 AI，要求它先读 [AGENTS.md](AGENTS.md)。从以下两个只读命令开始，按 JSON 返回的缺项继续。完整流程覆盖依赖安装、配置、音频检测、联网验证、计划任务与回滚。
+
+```powershell
+python -B agent.py check
+powershell.exe -NoProfile -NonInteractive -File scripts/agent_tasks.ps1 status
+```
+
+FFmpeg 可按需通过 winget 安装。[VB-CABLE 驱动](https://vb-audio.com/Cable/) 和 TeamSpeak 客户端仍需在目标桌面配置。请勿把密码、密钥或 Cookie 发到聊天中。
 
 [查看维护记录](docs/history.md) · 2026 年 6 月至 12 月的本地开发历程，含各阶段源码和测试结果。
 
@@ -156,6 +167,8 @@ Windows 默认按双声道 48 kHz 输出，可用 `.env` 中的 `AUDIO_CHANNELS=
 
 ### RDP 断开后保持音频
 
+以下为旧版手动配置。新部署请按 [AGENTS.md](AGENTS.md) 使用托管任务，两种方式不要混用。
+
 双击 `scripts\setup_audio_keepalive.bat` 并允许 UAC，以 SYSTEM 身份安装计划任务。它监听
 `TerminalServices-LocalSessionManager/Operational` 的事件 24，读取事件中真正的
 RDP `SessionID`，确认该会话里同时运行 TeamSpeak 和音乐机器人后，再用 `tscon`
@@ -225,6 +238,8 @@ ts6-musicbot-win/
 - 某些歌曲可能需要 VIP 才能获取播放链接
 
 ## 后台运行与测试
+
+新部署使用 [代理任务管理入口](AGENTS.md)。下面的手动脚本供旧部署维护。
 
 参阅 [Windows 运维说明](docs/windows.md) 了解排障步骤、后台任务的影响和移除方法。
 
